@@ -268,6 +268,15 @@ def pga_estimator(
     return phi
 
 
+def _circular_box_mean(x: Tensor, h: int) -> Tensor:
+    """Circular moving average of 1D `x` over ``2*h+1`` samples."""
+    n = x.shape[0]
+    h = min(h, (n - 1) // 2)
+    xd = x.to(torch.float64)
+    c = torch.cumsum(torch.cat([xd[n - h - 1 :], xd, xd[:h]]), 0)
+    return ((c[2 * h + 1 :] - c[:n]) / (2 * h + 1)).to(x.dtype)
+
+
 def pga_window_estimate(
     img: Tensor,
     thr_db: float = 10.0,
@@ -336,9 +345,7 @@ def pga_window_estimate(
     ws = max(3, ntheta // 4096)
     width = ntheta
     for _ in range(6):
-        s = sum(
-            torch.roll(s0, j) for j in range(-(ws // 2), ws // 2 + 1)
-        ) / (2 * (ws // 2) + 1)
+        s = _circular_box_mean(s0, ws // 2)
         ped = torch.median(s)
         thr = ped + (torch.max(s) - ped) * 10 ** (-thr_db / 10)
         below = s <= thr
