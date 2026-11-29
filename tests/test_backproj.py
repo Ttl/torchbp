@@ -839,6 +839,104 @@ class TestBackprojectionPolarKnab(TestCase):
             torch.testing.assert_close(res_cpu, res_gpu, atol=1e-3, rtol=1e-2)
 
 
+class TestBackprojectionPolarInterpReference(TestCase):
+    """Polar backprojection against an fp64 evaluation of the same sum for
+    every range interpolation method. The number of range rows is not a
+    multiple of the kernel's pixels per thread, and the data window starts
+    and ends inside the image, so pulses fall off both ends of the data and
+    the windowed-sinc kernels are cut by both edges."""
+
+    fc = 6e9
+    r_res = 0.08
+    d0 = -1.9
+    data_fmod = 0.9
+    nsamples = 100
+
+    def _scene(self, device, nr):
+        g = torch.Generator().manual_seed(3)
+        nsweeps = 16
+        data = torch.randn(nsweeps, self.nsamples, generator=g, dtype=torch.complex64)
+        pos = torch.zeros(nsweeps, 3)
+        pos[:, 0] = 0.1 * torch.randn(nsweeps, generator=g)
+        pos[:, 1] = torch.linspace(-0.5, 0.5, nsweeps)
+        pos[:, 2] = 1.0 + 0.1 * torch.randn(nsweeps, generator=g)
+        grid = {"r": (2.0, 9.0), "theta": (-0.8, 0.8), "nr": nr, "ntheta": 5}
+        return data.to(device), pos.to(device), grid
+
+    def _weights(self, u, method):
+        """Kernel weight at tap offset u (fp64)."""
+        if method[0] == "lanczos":
+            a = method[1] / 2
+            return torch.sinc(u) * torch.sinc(u / a)
+        a = method[1] / 2
+        v = 1 - 1 / method[2]
+        w = torch.sinc(u) * torch.cosh(
+            math.pi * v * a * torch.sqrt((1 - (u / a) ** 2).clamp(min=0))
+        ) / math.cosh(math.pi * v * a)
+        return torch.where(u.abs() >= a, torch.zeros_like(w), w)
+
+    def _reference(self, data, pos, grid, method):
+        f32 = torch.float32
+        r0, r1 = grid["r"]
+        t0, t1 = grid["theta"]
+        r = (torch.tensor(r0, dtype=f32) + torch.arange(grid["nr"], dtype=f32)
+             * torch.tensor((r1 - r0) / grid["nr"], dtype=f32)).double()[:, None]
+        t = (torch.tensor(t0, dtype=f32) + torch.arange(grid["ntheta"], dtype=f32)
+             * torch.tensor((t1 - t0) / grid["ntheta"], dtype=f32)).double()[None, :]
+        x = (r * torch.sqrt(1 - t * t))[None]
+        y = (r * t)[None]
+        p = pos.double().cpu()
+        D = data.cpu().to(torch.complex128)
+        n = self.nsamples
+        px, py, pz = (p[:, i][:, None, None] for i in range(3))
+        d = torch.sqrt((x - px) ** 2 + (y - py) ** 2 + pz ** 2)
+        sx = (d + self.d0) / self.r_res
+        sweep = torch.arange(D.shape[0])[:, None, None].expand_as(sx)
+        if method == "linear":
+            i0 = sx.floor().long()
+            valid = (sx >= 0) & (i0 <= n - 2)
+            i0c = i0.clamp(0, n - 2)
+            fr = sx - i0
+            s = D[sweep, i0c] * (1 - fr) + D[sweep, i0c + 1] * fr
+        else:
+            a = method[1] // 2
+            valid = (sx >= 0) & (sx < n - 1)
+            s = torch.zeros_like(sx, dtype=torch.complex128)
+            base = torch.ceil(sx - a).long()
+            for j in range(2 * a + 1):
+                i = base + j
+                inside = (i >= 0) & (i <= n - 1) & (i <= torch.floor(sx + a))
+                w = self._weights(sx - i, method)
+                s = s + torch.where(inside, w * D[sweep, i.clamp(0, n - 1)],
+                                    torch.zeros_like(s))
+        k = 4 * math.pi * self.fc / C0
+        s = torch.where(valid, s, torch.zeros_like(s))
+        return (s * torch.exp(1j * (k * d - self.data_fmod * sx))).sum(0)
+
+    def _run(self, device, methods, tol):
+        for nr in (5, 7, 8):
+            data, pos, grid = self._scene(device, nr)
+            for method in methods:
+                ref = self._reference(data, pos, grid, method)
+                img = torchbp.ops.backprojection_polar_2d(
+                    data, grid, self.fc, self.r_res, pos, d0=self.d0,
+                    data_fmod=self.data_fmod, interp_method=method)[0]
+                img = img.cpu().to(torch.complex128)
+                # Both ends of the data window are inside the image.
+                self.assertTrue((ref.abs() > 0).all())
+                err = (img - ref).abs().max() / ref.abs().max()
+                self.assertLess(err.item(), tol, msg=f"{method} nr={nr}")
+
+    def test_linear_cpu(self):
+        self._run("cpu", ["linear"], 1e-4)
+
+    @requires_cuda
+    def test_cuda(self):
+        self._run("cuda", ["linear", ("knab", 4, 1.5), ("knab", 6, 1.3),
+                           ("knab", 8, 2.0), ("lanczos", 4), ("lanczos", 6),
+                           ("lanczos", 8)], 1e-4)
+
+
 class TestBackprojectionCart(TestCase):
     def sample_inputs(self, device, *, requires_grad=False):
         def make_tensor(size, dtype=torch.float32):

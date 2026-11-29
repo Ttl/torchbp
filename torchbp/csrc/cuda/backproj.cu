@@ -154,31 +154,35 @@ __global__ void backprojection_polar_2d_kernel(
         dem_wt = ft - dem_it0;
     }
 
+    // Rows past Nr (last thread of a column when Nr is not a multiple of
+    // PIXELS_PER_THREAD) get the geometry of the last row and a sample index
+    // base that fails the range check for every pulse. The pulse loop then
+    // needs no per-pixel row test: with it the unrolled loop was ~10% slower.
     #pragma unroll
     for(int k=0; k<PIXELS_PER_THREAD; ++k) {
-        if(idr_base + k < Nr) {
-            r[k] = r0 + (idr_base + k) * dr;
-            x[k] = r[k] * cos_theta;
-            y[k] = r[k] * sin_theta;
-            float zz = z0;
-            if constexpr (HasDem) {
-                const float fr = (idr_base + k) * dem_r_scale;
-                const int ir0 = min((int)fr, dem_nr - 1);
-                const int ir1 = min(ir0 + 1, dem_nr - 1);
-                const float wr = fr - ir0;
-                const float z00 = __ldg(&dem[ir0 * dem_ntheta + dem_it0]);
-                const float z01 = __ldg(&dem[ir0 * dem_ntheta + dem_it1]);
-                const float z10 = __ldg(&dem[ir1 * dem_ntheta + dem_it0]);
-                const float z11 = __ldg(&dem[ir1 * dem_ntheta + dem_it1]);
-                const float za = fmaf(dem_wt, z01 - z00, z00);
-                const float zb = fmaf(dem_wt, z11 - z10, z10);
-                z[k] = fmaf(wr, zb - za, za);
-                zz = z0 - z[k];
-            }
-            R0sq[k] = fmaf(zz, zz, r[k] * r[k]);
-            R0[k] = sqrtf(R0sq[k]);
-            s0[k] = range_index_base(ric, r[k], zz);
+        const int row = min(idr_base + k, Nr - 1);
+        r[k] = r0 + row * dr;
+        x[k] = r[k] * cos_theta;
+        y[k] = r[k] * sin_theta;
+        float zz = z0;
+        if constexpr (HasDem) {
+            const float fr = row * dem_r_scale;
+            const int ir0 = min((int)fr, dem_nr - 1);
+            const int ir1 = min(ir0 + 1, dem_nr - 1);
+            const float wr = fr - ir0;
+            const float z00 = __ldg(&dem[ir0 * dem_ntheta + dem_it0]);
+            const float z01 = __ldg(&dem[ir0 * dem_ntheta + dem_it1]);
+            const float z10 = __ldg(&dem[ir1 * dem_ntheta + dem_it0]);
+            const float z11 = __ldg(&dem[ir1 * dem_ntheta + dem_it1]);
+            const float za = fmaf(dem_wt, z01 - z00, z00);
+            const float zb = fmaf(dem_wt, z11 - z10, z10);
+            z[k] = fmaf(wr, zb - za, za);
+            zz = z0 - z[k];
         }
+        R0sq[k] = fmaf(zz, zz, r[k] * r[k]);
+        // Floor of d + R0 in the pulse loop, see there.
+        R0[k] = fmaxf(sqrtf(R0sq[k]), 1e-30f);
+        s0[k] = (idr_base + k < Nr) ? range_index_base(ric, r[k], zz) : -1e30f;
     }
 
     const int pos_batch_offset = idbatch * nsweeps * 3;
@@ -213,8 +217,6 @@ __global__ void backprojection_polar_2d_kernel(
 
         #pragma unroll
         for(int k=0; k<PIXELS_PER_THREAD; ++k) {
-            if(idr_base + k >= Nr) continue;
-
             float px = x[k] - pos_x;
             float py = y[k] - pos_y;
             // Distance in the polar form d^2 = r^2 + |p|^2
@@ -236,10 +238,20 @@ __global__ void backprojection_polar_2d_kernel(
             if constexpr (HasDem) {
                 e = fmaf(-2.0f * z[k], pzd, e);
             }
-            float d = sqrtf(fmaxf(R0sq[k] + e, 0.0f));
+            float d;
+            if constexpr (HasAntennaPattern) {
+                // d is also used for the look angle.
+                d = sqrtf(fmaxf(R0sq[k] + e, 0.0f));
+            } else {
+                d = sqrtf(R0sq[k] + e);
+            }
 
             // d - R0, used for both the sample index and the phase.
-            const float delta = __fdividef(e, fmaxf(d + R0[k], 1e-30f));
+            // d + R0 >= R0 (floored at 1e-30), so one max guards both the
+            // division and a d^2 that rounds below zero when the platform
+            // is at the pixel: the square root is then NaN and fmaxf
+            // returns R0, the same as d = 0.
+            const float delta = __fdividef(e, fmaxf(d + R0[k], R0[k]));
             float sx = fmaf(delta_r, delta, s0[k]);
 
             // Bounds check and interpolation

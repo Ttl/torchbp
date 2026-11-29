@@ -80,15 +80,74 @@ __device__ static inline float fast_atan2f(float y, float x) {
 // knab_kernel and knab_kernel_norm are shared with the CPU backend in
 // ../util_shared.h.
 
+// (sin(pi*r), cos(pi*r)) for |r| <= 0.5 without range reduction: the
+// polynomials of the host sincospi (../util_shared.h). ~1e-8 relative error
+// of the sine (so it stays accurate towards r = 0), ~3e-8 absolute of the
+// cosine. A fraction of the cost of the sinpif/sincospif library calls,
+// which dominate a windowed-sinc tap loop when called per tap or per call.
+__device__ static inline void sincospi_reduced(float r, float *sn, float *cs) {
+    const float u = r * r;
+    float s = 0.0778885794857989f;
+    s = fmaf(s, u, -0.5983952894635156f);
+    s = fmaf(s, u, 2.550091904145188f);
+    s = fmaf(s, u, -5.167710704395367f);
+    s = fmaf(s, u, 3.1415926441706428f);
+    float c = 0.22049100664642599f;
+    c = fmaf(c, u, -1.3322375115287677f);
+    c = fmaf(c, u, 4.058461261992171f);
+    c = fmaf(c, u, -4.934794985432785f);
+    c = fmaf(c, u, 0.9999999672684953f);
+    *sn = s * r;
+    *cs = c;
+}
+
+// 1D Lanczos interpolation. Same kernel as lanczos_kernel, with the two
+// sines factored out of the tap loop:
+//   sin(pi*(pos - i))   = (-1)^(i - i0) * sin(pi*(pos - i0))
+//   sin(pi*(pos - i)/a) by rotating (sin, cos) of the first tap by -pi/a
+// instead of two library sine calls per tap, and one division per tap
+// instead of two. The rotation has ~1e-7 absolute error, which is not
+// enough for the tap nearest to pos: its sine goes to zero with pos - i
+// while the weight stays ~1, so that one is evaluated directly.
 template<class T, class T2>
 __device__ T lanczos_interp_1d(const T2 *img, int n, float pos, int order) {
     float a = 0.5f * order;
     int start = max(0, (int)ceilf(pos - a));
     int end = min(n-1, (int)floorf(pos + a));
+    const float inv_a = 1.0f / a;
+    // i0 is the nearest tap: pos - i0 is exact and within [-0.5, 0.5].
+    const float i0 = rintf(pos);
+    const int i_near = (int)i0;
+    float su, cu, s_near, c_near;
+    sincospi_reduced(pos - i0, &su, &cu);
+    sincospi_reduced((pos - i0) * inv_a, &s_near, &c_near);
+    // a/pi^2 * sin(pi*(pos - i)) for the first tap.
+    float sp = su * (a * 0.10132118364233778f);
+    if ((start - i_near) & 1) sp = -sp;
+    // Rotation step. Loop invariant in the callers' loops; the library
+    // call keeps the accumulated error of high orders down.
+    float sa, ca, ds, dc;
+    sincospif(inv_a, &ds, &dc);
+    // First tap of the unclamped kernel: (pos - start0)/a is within [0, 1],
+    // shifted by half to the polynomial's range. Taps cut off by the lower
+    // edge (pos < a) are stepped over.
+    const int start0 = (int)ceilf(pos - a);
+    sincospi_reduced((pos - start0) * inv_a - 0.5f, &ca, &sa);
+    ca = -ca;
+    for (int i = start0; i < start; i++) {
+        const float t = fmaf(sa, dc, -ca * ds);
+        ca = fmaf(ca, dc, sa * ds);
+        sa = t;
+    }
     T sum{};
     for (int i = start; i <= end; i++) {
-        float dx = pos - i;
-        float w = lanczos_kernel(dx, a);
+        const float dx = pos - i;
+        float w = __fdividef(sp * ((i == i_near) ? s_near : sa), dx * dx);
+        w = (dx == 0.0f) ? 1.0f : w;
+        const float t = fmaf(sa, dc, -ca * ds);
+        ca = fmaf(ca, dc, sa * ds);
+        sa = t;
+        sp = -sp;
         T val;
         if constexpr (::cuda::std::is_same_v<T2, complex32_t> || ::cuda::std::is_same_v<T2, half2>) {
             half2 val_h = ((half2*)img)[i];
@@ -116,15 +175,36 @@ __device__ T lanczos_interp_2d(const T2 *img, int nx, int ny, float x, float y, 
     return sum;
 }
 
+// 1D Knab interpolation. Same kernel as knab_kernel, with
+// sin(pi*(pos - i)) = (-1)^(i - i0) * sin(pi*(pos - i0)) evaluated once for
+// all taps and the two divisions of a tap merged:
+//   w = sin(pi*x)/(pi*x) * (norm/n + n)/(norm + 1)
+//     = sin(pi*x)/pi/(norm + 1) * (norm + n^2) / (n*x)
 template<class T, class T2>
 __device__ T knab_interp_1d(const T2 *img, int n, float pos, int order, float v, float norm) {
     float a = 0.5f * order;
     int start = max(0, (int)ceilf(pos - a));
     int end = min(n-1, (int)floorf(pos + a));
+    const float inv_a = 1.0f / a;
+    const float c = kPI * a * v;
+    // sin(pi*(pos - i))/pi/(norm + 1) for the first tap. i0 is the nearest
+    // tap: pos - i0 is exact and within [-0.5, 0.5].
+    const float i0 = rintf(pos);
+    float su, cu;
+    sincospi_reduced(pos - i0, &su, &cu);
+    float sp = su * (0.31830988618379067f / (norm + 1.0f));
+    if ((start - (int)i0) & 1) sp = -sp;
     T sum{};
     for (int i = start; i <= end; i++) {
-        float dx = pos - i;
-        float w = knab_kernel(dx, a, v, norm);
+        const float dx = pos - i;
+        const float xa = dx * inv_a;
+        const float nn = expf(c * (sqrtf(fmaf(-xa, xa, 1.0f)) - 1.0f));
+        float w = __fdividef(sp * fmaf(nn, nn, norm), nn * dx);
+        // Same special cases as knab_kernel (the square root is NaN past
+        // the kernel support).
+        w = (fabsf(dx) >= a) ? 0.0f : w;
+        w = (dx == 0.0f) ? 1.0f : w;
+        sp = -sp;
         T val;
         if constexpr (::cuda::std::is_same_v<T2, complex32_t> || ::cuda::std::is_same_v<T2, half2>) {
             half2 val_h = ((half2*)img)[i];
