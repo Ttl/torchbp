@@ -634,6 +634,13 @@ struct BlocksvdParams {
     float dtheta;
     float d0;
     float data_fmod;
+    // Phase split (see fill_blocksvd_row_table): reference height, range
+    // resolution, pulse loop coefficient (rad/m) and the per range row
+    // table [Nr, 4] of (r, s0, carrier cos, carrier sin).
+    float z0;
+    float r_res;
+    float loop_coef;
+    const float* rtab;
     // Optional pixel-height map [dem_nr, dem_ntheta] sharing the grid
     // extent (pixel index * scale = DEM index, bilinear, edge clamped,
     // same convention as backprojection_polar_2d). nullptr: z = 0 plane.
@@ -673,22 +680,31 @@ __device__ __forceinline__ void blocksvd_accumulate_pixel(
           const float2* __restrict__ data_row,
           float2 w,
           float r,
+          float sidx0,
           float theta,
           float ct,
           float z,
           float pos_x,
           float pos_y,
           float pos_z,
+          float pn2,
           const BlocksvdParams p,
           float* acc_r,
           float* acc_i) {
-    const float px = r * ct - pos_x;
-    const float py = r * theta - pos_y;
-    const float pz = z - pos_z;
-
-    // Calculate distance to the pixel (z = 0 without a DEM).
-    const float d = sqrtf(px * px + py * py + pz * pz);
-    const float sx = p.delta_r * (d + p.d0);
+    // d^2 = R0^2 + e, R0 the distance from (0, 0, z0) to the flat pixel and
+    // e = d^2 - R0^2 from the platform offset terms (pn2 = |pos|^2 - z0^2)
+    // and the pixel height (z = 0 without a DEM). d - R0 = e / (d + R0)
+    // keeps full relative precision where the phase of the fp32 distance
+    // itself is tens of mrad off at km range. sidx0 is the sample index of R0
+    // and the carrier of R0 is already folded into the staged image.
+    const float x = r * ct;
+    const float y = r * theta;
+    float e = fmaf(-2.0f * x, pos_x, fmaf(-2.0f * y, pos_y, pn2));
+    e = fmaf(z, z - 2.0f * pos_z, e);
+    const float R0 = fmaf(sidx0, p.r_res, -p.d0);
+    const float d = sqrtf(fmaxf(fmaf(R0, R0, e), 0.0f));
+    const float delta = __fdividef(e, fmaxf(d + R0, 1e-30f));
+    const float sx = fmaf(p.delta_r, delta, sidx0);
 
     // Linear interpolation.
     const int id0 = sx;
@@ -702,7 +718,7 @@ __device__ __forceinline__ void blocksvd_accumulate_pixel(
     const float si = s0.y + f * (s1.y - s0.y);
 
     float ref_sin, ref_cos;
-    __sincosf(fmaf(p.ref_phase, d, -p.data_fmod * sx), &ref_sin, &ref_cos);
+    __sincosf(p.loop_coef * delta, &ref_sin, &ref_cos);
     const float vr = sr * ref_cos - si * ref_sin;
     const float vi = sr * ref_sin + si * ref_cos;
 
@@ -733,8 +749,9 @@ __device__ void blocksvd_warp_sum(
           const float2* __restrict__ data_row,
           float2 (*sh)[TR],
           float (*shz)[TR],
+          float2 *shrow,
           int ri0, int ri1, int ti0, int ti1,
-          float pos_x, float pos_y, float pos_z,
+          float pos_x, float pos_y, float pos_z, float pn2,
           bool active,
           const BlocksvdParams p,
           float* acc_r,
@@ -749,11 +766,20 @@ __device__ void blocksvd_warp_sum(
             for (int t = threadIdx.x; t < nrow * ncol; t += blockDim.x) {
                 const int ii = t / ncol;
                 const int jj = t - ii * ncol;
-                sh[jj][ii] = *(const float2*)(
+                // Image pixel times the conjugated carrier of its row's
+                // reference distance.
+                const float2 v = *(const float2*)(
                         img + (size_t)(rb + ii) * p.Ntheta + tb + jj);
+                const float cc = __ldg(&p.rtab[4 * (rb + ii) + 2]);
+                const float cs = __ldg(&p.rtab[4 * (rb + ii) + 3]);
+                sh[jj][ii] = make_float2(v.x * cc + v.y * cs, v.y * cc - v.x * cs);
                 if constexpr (HasDem) {
                     shz[jj][ii] = blocksvd_dem_z(p, rb + ii, tb + jj);
                 }
+            }
+            for (int t = threadIdx.x; t < nrow; t += blockDim.x) {
+                shrow[t] = make_float2(__ldg(&p.rtab[4 * (rb + t)]),
+                                       __ldg(&p.rtab[4 * (rb + t) + 1]));
             }
             __syncthreads();
             if (!active) {
@@ -768,8 +794,8 @@ __device__ void blocksvd_warp_sum(
                     const float ct = sqrtf(fmaxf(0.0f, 1.0f - theta * theta));
                     const float z = HasDem ? shz[jj][ii] : 0.0f;
                     blocksvd_accumulate_pixel(
-                            data_row, sh[jj][ii], p.r0 + (rb + ii) * p.dr,
-                            theta, ct, z, pos_x, pos_y, pos_z, p,
+                            data_row, sh[jj][ii], shrow[ii].x, shrow[ii].y,
+                            theta, ct, z, pos_x, pos_y, pos_z, pn2, p,
                             acc_r, acc_i);
                 }
             } else {
@@ -779,8 +805,8 @@ __device__ void blocksvd_warp_sum(
                     for (int ii = lane; ii < nrow; ii += 32) {
                         const float z = HasDem ? shz[jj][ii] : 0.0f;
                         blocksvd_accumulate_pixel(
-                                data_row, sh[jj][ii], p.r0 + (rb + ii) * p.dr,
-                                theta, ct, z, pos_x, pos_y, pos_z, p,
+                                data_row, sh[jj][ii], shrow[ii].x, shrow[ii].y,
+                                theta, ct, z, pos_x, pos_y, pos_z, pn2, p,
                                 acc_r, acc_i);
                     }
                 }
@@ -823,6 +849,7 @@ __global__ void blocksvd_alpha_kernel(
           const BlocksvdParams p) {
     __shared__ float2 sh[TJ][TR];
     __shared__ float shz[HasDem ? TJ : 1][TR];
+    __shared__ float2 shrow[TR];
 
     const int idblock = blockIdx.y;
     const int lane = threadIdx.x & 31;
@@ -856,15 +883,19 @@ __global__ void blocksvd_alpha_kernel(
         data_row = data + (size_t)idsweep * p.sweep_samples;
     }
 
+    // |pos|^2 - z0^2: the pulse part of d^2 - R0^2.
+    const float pn2 = fmaf(pos_x, pos_x, fmaf(pos_y, pos_y,
+            (pos_z - p.z0) * (pos_z + p.z0)));
+
     float acc_r = 0.0f;
     float acc_i = 0.0f;
     if (ri1 - ri0 < 32) {
-        blocksvd_warp_sum<TR, TJ, true, HasDem>(img, data_row, sh, shz,
-                ri0, ri1, ti0, ti1, pos_x, pos_y, pos_z, active, p,
+        blocksvd_warp_sum<TR, TJ, true, HasDem>(img, data_row, sh, shz, shrow,
+                ri0, ri1, ti0, ti1, pos_x, pos_y, pos_z, pn2, active, p,
                 &acc_r, &acc_i);
     } else {
-        blocksvd_warp_sum<TR, TJ, false, HasDem>(img, data_row, sh, shz,
-                ri0, ri1, ti0, ti1, pos_x, pos_y, pos_z, active, p,
+        blocksvd_warp_sum<TR, TJ, false, HasDem>(img, data_row, sh, shz, shrow,
+                ri0, ri1, ti0, ti1, pos_x, pos_y, pos_z, pn2, active, p,
                 &acc_r, &acc_i);
     }
 
@@ -3130,10 +3161,22 @@ at::Tensor blocksvd_alpha_cuda(
         (unsigned int)nblocks};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
+    // Reference height and per range row table of the phase split (see
+    // fill_blocksvd_row_table).
+    const int Nr_img = img.size(0);
+    const double z0 = pos_contig.select(-1, 2).mean().item<double>();
+    at::Tensor rtab_cpu = torch::empty({Nr_img, 4},
+            torch::TensorOptions().dtype(torch::kFloat));
+    const double loop_coef = fill_blocksvd_row_table(
+            rtab_cpu.data_ptr<float>(), Nr_img, r0, dr, z0, fc, r_res, d0,
+            data_fmod);
+    at::Tensor rtab = rtab_cpu.to(data.device());
+
     const BlocksvdParams params = {
         (int)sweep_samples, (int)Ntheta, (float)(kPI * ref_phase), delta_r,
         (float)r0, (float)dr, (float)theta0, (float)dtheta,
         (float)d0, (float)data_fmod,
+        (float)z0, (float)r_res, (float)loop_coef, rtab.data_ptr<float>(),
         dem_ptr, dem_r_scale, dem_theta_scale, dem_nr, dem_ntheta};
 
     if (has_dem) {

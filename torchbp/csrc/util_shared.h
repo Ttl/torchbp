@@ -424,6 +424,40 @@ TBP_HOST_DEVICE static inline void grid_carrier_sincospi(const GridCarrier &g,
 #endif
 }
 
+// Per range row table of the blocksvd_alpha kernels: 4 floats per row,
+//   r        row range (the kernels take it from here so that it is the
+//            same value the table entries were computed from)
+//   s0       range sample index of the reference distance
+//            R0 = sqrt(r^2 + z0^2), (R0 + d0) / r_res
+//   cos, sin of the carrier pi*((ref - fm)*R0 - fm*d0)
+// evaluated in double. The kernels accumulate on d - R0 in fp32 (see
+// make_bp_carrier; the reference is the flat z0 plane also with a DEM, any
+// reference close to the true distance works) and take the km-scale part
+// of the phase from the table. Returns the pulse loop coefficient in
+// radians per meter.
+static inline double fill_blocksvd_row_table(float *tab, int Nr, double r0,
+        double dr, double z0, double fc, double r_res, double d0,
+        double data_fmod) {
+    const double pi = 3.14159265358979323846;
+    const double ref = 4.0 * fc / 299792458.0;
+    const double fm = data_fmod / pi / r_res;
+    const float r0f = (float)r0;
+    const float drf = (float)dr;
+    for (int i = 0; i < Nr; i++) {
+        // Single rounding of r0 + i*dr on the fp32 grid parameters, as the
+        // fused multiply-add of the image formation kernels gives.
+        const float r = (float)((double)r0f + (double)i * (double)drf);
+        const double R0 = std::sqrt((double)r * r + z0 * z0);
+        double v = (ref - fm) * R0 - fm * d0;
+        v -= 2.0 * std::rint(0.5 * v);
+        tab[4 * i + 0] = r;
+        tab[4 * i + 1] = (float)((R0 + d0) / r_res);
+        tab[4 * i + 2] = (float)std::cos(pi * v);
+        tab[4 * i + 3] = (float)std::sin(pi * v);
+    }
+    return pi * (ref - fm);
+}
+
 // Carrier of the forward projection (raw FMCW data simulation) kernels:
 // -2*fc*tau half-cycles with tau = 2*(d + d0)/c, d the distance from the
 // platform to the pixel. It is ~1e5 half-cycles at km range, where the fp32

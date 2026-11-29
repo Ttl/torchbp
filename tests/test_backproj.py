@@ -2118,3 +2118,83 @@ class TestProjectionPhasePrecision(TestCase):
     @requires_cuda
     def test_cuda(self):
         self._run("cuda")
+
+
+class TestBlocksvdAlphaPhasePrecision(TestCase):
+    """blocksvd_alpha against an fp64 evaluation of the same sums. The
+    kernels accumulate on the difference to a per range row reference
+    distance whose sample index and carrier come from a table computed in
+    double, so the result must match to well below 1 mrad where the phase
+    of the fp32 distance is tens of mrad (km range) to radians (100 km)
+    off."""
+
+    fc = 6e9
+    r_res = 0.4
+    data_fmod = -1.1
+
+    def _phase_rms_mrad(self, device, r0, height, d0, th, use_dem):
+        g = torch.Generator().manual_seed(0)
+        nsweeps, nsamples = 96, 4096
+        nr, ntheta = 96, 48
+        dr, dtheta = 1.0, 2 * th / ntheta
+        i = torch.arange(nsamples, dtype=torch.float64)[None]
+        ph = 2 * math.pi * torch.rand(nsweeps, 1, generator=g, dtype=torch.float64)
+        data = ((1 + 0.3 * torch.cos(0.01 * i))
+                * torch.exp(1j * (0.8 * i + ph))).to(torch.complex64).to(device)
+        pos = torch.zeros(nsweeps, 3)
+        pos[:, 0] = 0.05 * torch.randn(nsweeps, generator=g)
+        pos[:, 1] = torch.linspace(-3, 3, nsweeps)
+        pos[:, 2] = height + 0.05 * torch.randn(nsweeps, generator=g)
+        pos = pos.to(device)
+        img = torch.randn(nr, ntheta, dtype=torch.complex64, generator=g).to(device)
+        dem = (30 * torch.rand(nr, ntheta, generator=g)).float().to(device) if use_dem else None
+        # Tall, wide and short (fewer rows than a warp) blocks, partial
+        # sweep windows.
+        blocks = torch.tensor([[0, 40, 0, 16, 0, 96], [40, 96, 10, 48, 8, 80],
+                               [5, 25, 3, 9, 0, 96]], dtype=torch.int32, device=device)
+        out = torchbp.ops.blocksvd_alpha(
+            img, data, pos, blocks, self.fc, self.r_res, r0, dr, -th, dtheta,
+            d0=d0, data_fmod=self.data_fmod, dem=dem).to(torch.complex128)
+
+        f32 = torch.float32
+        r = (torch.tensor(r0, dtype=f32) + torch.arange(nr, dtype=f32)
+             * torch.tensor(dr, dtype=f32)).double().to(device)[:, None]
+        t = (torch.tensor(-th, dtype=f32) + torch.arange(ntheta, dtype=f32)
+             * torch.tensor(dtheta, dtype=f32)).double().to(device)[None, :]
+        z = dem.double() if use_dem else torch.zeros(nr, ntheta, dtype=torch.float64, device=device)
+        points = torch.stack([r * torch.sqrt(1 - t * t), (r * t).expand(nr, ntheta), z], -1)
+        d64 = data.to(torch.complex128)
+        p64 = pos.double()
+        k = 4 * math.pi * self.fc / C0
+        ref = torch.zeros(len(blocks), nsweeps, dtype=torch.complex128, device=device)
+        for b, (a0, a1, b0, b1, s0, s1) in enumerate(blocks.tolist()):
+            pts = points[a0:a1, b0:b1].reshape(-1, 3)
+            w = img[a0:a1, b0:b1].reshape(-1).to(torch.complex128)
+            d = torch.sqrt(((pts[:, None, :] - p64[None]) ** 2).sum(-1))
+            sx = (d + d0) / self.r_res
+            i0 = sx.floor().long()
+            fr = sx - i0
+            n = torch.arange(nsweeps, device=device)[None].expand_as(i0)
+            v = (d64[n, i0] * (1 - fr) + d64[n, i0 + 1] * fr) \
+                * torch.exp(1j * (k * d - self.data_fmod * sx))
+            a = (w.conj()[:, None] * v).sum(0)
+            a[:s0] = 0
+            a[s1:] = 0
+            ref[b] = a
+        m = ref.abs() > 0.3 * ref.abs().median()
+        self.assertTrue(torch.all(out[ref == 0] == 0))
+        return 1e3 * torch.angle(out * ref.conj())[m].pow(2).mean().sqrt().item()
+
+    def _run(self, device):
+        for r0, height, d0, th in ((1200.0, 150.0, 0.3, 0.3),
+                                   (100000.0, 8000.0, -100300.123, 0.002)):
+            for use_dem in (False, True):
+                self.assertLess(
+                    self._phase_rms_mrad(device, r0, height, d0, th, use_dem), 0.5)
+
+    def test_cpu(self):
+        self._run("cpu")
+
+    @requires_cuda
+    def test_cuda(self):
+        self._run("cuda")

@@ -3438,6 +3438,8 @@ static void blocksvd_alpha_kernel_cpu(
           float r0, float dr, float theta0, float dtheta, float d0,
           float data_fmod, const float* dem, float dem_r_scale,
           float dem_theta_scale, int dem_nr, int dem_ntheta,
+          const float* rtab_r, const float* rtab_s0, const float* rtab_cc,
+          const float* rtab_cs, float z0, float r_res, float loop_hc,
           int idblock, int idsweep) {
     constexpr int CHUNK = 256;
     float cs_buf[CHUNK], sn_buf[CHUNK], frac_buf[CHUNK];
@@ -3460,7 +3462,12 @@ static void blocksvd_alpha_kernel_cpu(
     const float pos_x = pos[idsweep * 3 + 0];
     const float pos_y = pos[idsweep * 3 + 1];
     const float pos_z = pos[idsweep * 3 + 2];
-    const float pz2 = pos_z * pos_z;
+    // Phase split (see fill_blocksvd_row_table): the pulse works on d - R0,
+    // R0 the distance from (0, 0, z0) to the flat pixel; its sample index
+    // and carrier come from the per range row table. pn2 = |pos|^2 - z0^2
+    // is the pulse part of e = d^2 - R0^2.
+    const float pn2 = pos_x * pos_x + pos_y * pos_y
+                    + (pos_z - z0) * (pos_z + z0);
     const float* data_row = (const float*)(data + (size_t)idsweep * sweep_samples);
 
     // Theta in the outer loop, SIMD over range rows: blocksvd blocks are
@@ -3485,15 +3492,21 @@ static void blocksvd_alpha_kernel_cpu(
         for (int rb = ri0; rb < ri1; rb += CHUNK) {
             const int nchunk = std::min(CHUNK, ri1 - rb);
 
+            // Chunk views of the row table, indexed by q alone: with
+            // -fwrapv (in the Python default flags) an rb + q index is not
+            // provably contiguous and the pass below stays scalar.
+            const float* tab_r = rtab_r + rb;
+            const float* tab_s0 = rtab_s0 + rb;
+            const float* tab_cc = rtab_cc + rb;
+            const float* tab_cs = rtab_cs + rb;
+
             // Geometry + phase pass. idx = -1 marks pixels outside the
             // data range window.
 #pragma omp simd
             for (int q = 0; q < nchunk; q++) {
-                const float r = r0 + (rb + q) * dr;
-                const float px = r * ct - pos_x;
-                const float py = r * theta - pos_y;
-
-                float dz2 = pz2;
+                const float r = tab_r[q];
+                const float s0 = tab_s0[q];
+                float e = pn2 - 2.0f * (r * ct * pos_x + r * theta * pos_y);
                 if constexpr (HasDem) {
                     const float fr = (rb + q) * dem_r_scale;
                     int ir0 = (int)fr;
@@ -3506,12 +3519,16 @@ static void blocksvd_alpha_kernel_cpu(
                         + dem_wt * (dem_row0[dem_it1] - dem_row0[dem_it0]);
                     const float zb = dem_row1[dem_it0]
                         + dem_wt * (dem_row1[dem_it1] - dem_row1[dem_it0]);
-                    const float pz = za + wr * (zb - za) - pos_z;
-                    dz2 = pz * pz;
+                    const float zq = za + wr * (zb - za);
+                    e += zq * (zq - 2.0f * pos_z);
                 }
-                const float d = sqrtf(px * px + py * py + dz2);
+                const float R0 = s0 * r_res - d0;
+                const float d2 = R0 * R0 + e;
+                const float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
+                const float den = d + R0;
+                const float delta = e / (den > 1e-30f ? den : 1e-30f);
 
-                const float sx = delta_r * (d + d0);
+                const float sx = s0 + delta_r * delta;
                 const int id0 = (int)sx;
                 // Float-domain check: (int)sx truncates toward zero, so
                 // sx in (-1, 0) would pass an id0 >= 0 check and
@@ -3524,9 +3541,12 @@ static void blocksvd_alpha_kernel_cpu(
                 frac_buf[q] = sx - id0;
 
                 float ref_sin, ref_cos;
-                sincospi(ref_phase * d - data_fmod * sx, &ref_sin, &ref_cos);
-                cs_buf[q] = ref_cos;
-                sn_buf[q] = ref_sin;
+                sincospi(loop_hc * delta, &ref_sin, &ref_cos);
+                // Carrier of the row's reference distance.
+                const float cc = tab_cc[q];
+                const float cs = tab_cs[q];
+                cs_buf[q] = ref_cos * cc - ref_sin * cs;
+                sn_buf[q] = ref_sin * cc + ref_cos * cs;
             }
 
             // Copy pass: only the data-dependent sample loads and the
@@ -3630,6 +3650,23 @@ at::Tensor blocksvd_alpha_cpu(
     // See backprojection_cart_2d_cpu for why the team size is set explicitly.
     omp_set_num_threads(omp_get_num_procs());
 
+    // Reference height and per range row table of the phase split (see
+    // fill_blocksvd_row_table).
+    const int Nr_img = img.size(0);
+    const double z0 = pos_contig.select(-1, 2).mean().item<double>();
+    std::vector<float> rtab((size_t)Nr_img * 4);
+    const double loop_coef = fill_blocksvd_row_table(
+            rtab.data(), Nr_img, r0, dr, z0, fc, r_res, d0, data_fmod);
+    // Separate arrays: the kernel's SIMD pass over range rows needs unit
+    // stride loads.
+    std::vector<float> rtab_r(Nr_img), rtab_s0(Nr_img), rtab_cc(Nr_img), rtab_cs(Nr_img);
+    for (int i = 0; i < Nr_img; i++) {
+        rtab_r[i] = rtab[4 * i + 0];
+        rtab_s0[i] = rtab[4 * i + 1];
+        rtab_cc[i] = rtab[4 * i + 2];
+        rtab_cs[i] = rtab[4 * i + 3];
+    }
+
     // Dynamic schedule: sweeps outside a block's aperture window return
     // immediately, so per-(block, sweep) work is very uneven.
     auto kernel = has_dem ? &blocksvd_alpha_kernel_cpu<true>
@@ -3642,6 +3679,8 @@ at::Tensor blocksvd_alpha_cpu(
                     sweep_samples, nsweeps, Ntheta, ref_phase, delta_r,
                     r0, dr, theta0, dtheta, d0, data_fmod / kPI,
                     dem_ptr, dem_r_scale, dem_theta_scale, dem_nr, dem_ntheta,
+                    rtab_r.data(), rtab_s0.data(), rtab_cc.data(), rtab_cs.data(),
+                    (float)z0, (float)r_res, (float)(loop_coef / kPI),
                     idblock, idsweep);
         }
     }
