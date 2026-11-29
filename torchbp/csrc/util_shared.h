@@ -105,6 +105,25 @@ TBP_HOST_DEVICE static T interp2d_grady(const T *img, int nx, int ny,
            img[(x_int+1)*ny + y_int+1]*x_frac;
 }
 
+// Carrier range difference rpz - dz of the polar resampling and FFBP merge
+// kernels, where
+//   rpz = sqrt(z0^2 + rp^2), rp^2 = d^2 + o0^2 + o1^2 + 2*d*proj
+//   dz  = sqrt(zd^2 + d^2)
+// are the 3D distances to the output pixel from the source and from the
+// output frame origin (proj = o0*cos(theta) + o1*sin(theta), z0 and zd are
+// the two origin heights above the pixel). Better precision that direct
+// subtraction. The difference of squares is evaluated from the small
+// origin-offset terms only, so the error scales with the origin offset instead
+// of with the range:
+//   rpz - dz = (rpz^2 - dz^2) / (rpz + dz)
+template<class T>
+TBP_HOST_DEVICE static inline T carrier_range_diff(T d, T proj, T o0, T o1,
+        T z0, T zd, T rpz, T dz) {
+    const T e = o0*o0 + o1*o1 + 2*d*proj + (z0 - zd)*(z0 + zd);
+    const T den = rpz + dz;
+    return den > 0 ? e / den : T(0);
+}
+
 TBP_HOST_DEVICE static inline float lanczos_kernel(float x, float a) {
     // |x| >= a is ensured by calling code
     if (x == 0.0f) {

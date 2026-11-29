@@ -46,7 +46,7 @@ static void polar_interp_kernel_linear_cpu(const c10::complex<T> *img, c10::comp
         const T z0 = z1 + dorigin[idbatch * 3 + 2];
         const T dz = sqrt(z1*z1 + d*d);
         const T rpz = sqrt(z0*z0 + rp*rp);
-        sincospi<T>(ref_phase * (rpz - dz)  - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospi<T>(ref_phase * (carrier_range_diff<T>(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz))  - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         c10::complex<T> ref = {ref_cos, ref_sin};
         out[idbatch * Nr1 * Ntheta1 + idr*Ntheta1 + idtheta] = v * ref;
     } else {
@@ -93,7 +93,7 @@ static void polar_interp_kernel_lanczos_cpu(const complex64_t *img, complex64_t 
         const float z0 = z1 + dorigin[idbatch * 3 + 2];
         const float dz = sqrtf(z1*z1 + d*d);
         const float rpz = sqrtf(z0*z0 + rp*rp);
-        sincospi<float>(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospi<float>(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         complex64_t ref = {ref_cos, ref_sin};
         out[idbatch * Nr1 * Ntheta1 + idr*Ntheta1 + idtheta] = v * ref;
     } else {
@@ -157,7 +157,7 @@ static void polar_interp_kernel_linear_grad_cpu(const c10::complex<T> *img, cons
         v = interp2d<c10::complex<T>>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         T ref_sin, ref_cos;
         const T dz = sqrt(z1*z1 + d*d);
-        sincospi<T>(ref_phase * (rpz - dz) - alias_fmod * (dri - idr), &ref_sin, &ref_cos);
+        sincospi<T>(ref_phase * (carrier_range_diff<T>(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz)) - alias_fmod * (dri - idr), &ref_sin, &ref_cos);
         ref = {ref_cos, ref_sin};
     }
 
@@ -1175,17 +1175,23 @@ static void ffbp_merge2_geom_pass_cpu(float d, float dz, float theta1,
         const bool ok = (dri >= 0.0f) & (dri < Nr-1) &
                         (dti >= 0.0f) & (dti < Ntheta-1);
 
-        float rpz, dzq;
+        // z0q, zdq: source and output origin heights above the pixel.
+        float rpz, dzq, z0q, zdq;
         if constexpr (HasDem) {
-            const float z0q = z0 - zp_buf[q];
+            z0q = z0 - zp_buf[q];
+            zdq = z1 - zp_buf[q];
             rpz = sqrtf(z0q*z0q + rp*rp);
             dzq = dzp_buf[q];
         } else {
+            z0q = z0;
+            zdq = z1;
             rpz = sqrtf(z0*z0 + rp*rp);
             dzq = dz;
         }
+        const float rdiff = carrier_range_diff(
+                d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0q, zdq, rpz, dzq);
         float ref_sin, ref_cos;
-        sincospi<float>(ref_phase * (rpz - dzq) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospi<float>(ref_phase * rdiff - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         cs_buf[q] = ref_cos;
         sn_buf[q] = ref_sin;
         rp_buf[q] = rp;

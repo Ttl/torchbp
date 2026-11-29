@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import math
 import torch
 from torch.testing._internal.common_utils import TestCase
 from torch.testing._internal.optests import opcheck
@@ -1112,3 +1113,63 @@ class TestFFBPMerge2Lanczos(TestCase):
         self._opcheck("cuda")
 
 
+
+
+class TestCarrierPhasePrecision(TestCase):
+    """The origin-change carrier exp(j*k*(rpz - dz)) must not carry the fp32
+    rounding of the two km-scale distances: at 1.2-1.5 km and 6 GHz the
+    direct subtraction of the square roots is ~18 mrad rms off, applied once
+    per source image so it does not average out through the FFBP tree."""
+
+    fc = 6e9
+    z1 = 150.0
+    grid_in = {"r": (1100.0, 1600.0), "theta": (-0.7, 0.7), "nr": 128, "ntheta": 128}
+    grid_out = {"r": (1200.0, 1500.0), "theta": (-0.5, 0.5), "nr": 96, "ntheta": 96}
+
+    def _reference_phase(self, dorigin):
+        # fp64 carrier phase on the fp32 output grid coordinates.
+        g = self.grid_out
+        f32 = torch.float32
+        r0, r1 = g["r"]
+        t0, t1 = g["theta"]
+        d = (torch.tensor(r0, dtype=f32)
+             + torch.tensor((r1 - r0) / g["nr"], dtype=f32)
+             * torch.arange(g["nr"], dtype=f32)).double()[:, None]
+        t = (torch.tensor(t0, dtype=f32)
+             + torch.tensor((t1 - t0) / g["ntheta"], dtype=f32)
+             * torch.arange(g["ntheta"], dtype=f32)).double()[None, :]
+        o = dorigin.double()
+        rp2 = d * d + o[0] ** 2 + o[1] ** 2 + 2 * d * (
+            o[0] * torch.sqrt(1 - t * t) + o[1] * t)
+        rpz = torch.sqrt((self.z1 + o[2]) ** 2 + rp2)
+        dz = torch.sqrt(self.z1 ** 2 + d * d)
+        return 4 * math.pi * self.fc / 299792458.0 * (rpz - dz)
+
+    def _phase_rms_mrad(self, out, phi):
+        out = out.cpu().to(torch.complex128)
+        self.assertTrue(bool((out.abs() > 0.5).all()))
+        e = torch.angle(out * torch.exp(-1j * phi))
+        return 1e3 * e.pow(2).mean().sqrt().item()
+
+    def _run(self, device):
+        gi, go = self.grid_in, self.grid_out
+        one = torch.ones(gi["nr"], gi["ntheta"], dtype=torch.complex64,
+                         device=device)
+        zero = torch.zeros_like(one)
+        for dy in (20.0, 150.0):
+            o = torch.tensor([0.4, dy, 0.7], dtype=torch.float32, device=device)
+            phi = self._reference_phase(o.cpu())
+            merged = torchbp.ops.ffbp_merge2(
+                one, zero, o, o, [gi, gi], self.fc, go, z0=self.z1,
+                alias=False, alias_fmod=0.0, output_alias=True)
+            interp = torchbp.ops.polar_interp_linear(
+                one, o, gi, self.fc, 0, go, self.z1, 0.0)
+            self.assertLess(self._phase_rms_mrad(merged, phi), 3.0)
+            self.assertLess(self._phase_rms_mrad(interp, phi), 3.0)
+
+    def test_cpu(self):
+        self._run("cpu")
+
+    @requires_cuda
+    def test_cuda(self):
+        self._run("cuda")

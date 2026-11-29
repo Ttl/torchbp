@@ -48,7 +48,7 @@ __global__ void polar_interp_kernel_linear(const complex64_t *img, complex64_t
         const float z0 = z1 + dorigin[idbatch * 3 + 2];
         const float dz = sqrtf(z1*z1 + d*d);
         const float rpz = sqrtf(z0*z0 + rp*rp);
-        sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         complex64_t ref = {ref_cos, ref_sin};
         out[idbatch * Nr1 * Ntheta1 + idr*Ntheta1 + idtheta] = v * ref;
     } else {
@@ -112,7 +112,7 @@ __global__ void polar_interp_kernel_linear_grad(const complex64_t *img, const
         v = interp2d<complex64_t>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         float ref_sin, ref_cos;
         const float dz = sqrtf(z1*z1 + d*d);
-        sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         ref = {ref_cos, ref_sin};
     }
 
@@ -227,7 +227,7 @@ __global__ void polar_interp_kernel_lanczos(const complex64_t *img,
         const float z0 = z1 + dorigin[idbatch * 3 + 2];
         const float dz = sqrtf(z1*z1 + d*d);
         const float rpz = sqrtf(z0*z0 + rp*rp);
-        sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+        sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
         complex64_t ref = {ref_cos, ref_sin};
         out[idbatch * Nr1 * Ntheta1 + idr*Ntheta1 + idtheta] = v * ref;
     } else {
@@ -1410,7 +1410,7 @@ __global__ void ffbp_merge2_kernel_lanczos(const complex64_t *img0, const comple
             float ref_sin, ref_cos;
             const float z0 = z1 + dorigin[id * 3 + 2] - zp;
             const float rpz = sqrtf(z0*z0 + rp*rp);
-            sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+            sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1p, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             pixel += v * ref;
         }
@@ -1511,7 +1511,7 @@ __global__ void ffbp_merge2_kernel_knab(const complex64_t *img0, const complex64
                     img, Nr[id], Ntheta[id], dri, dti, order, knab_v, knab_norm, nu);
 
             float ref_sin, ref_cos;
-            sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+            sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1p, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             pixel += v * ref;
         }
@@ -1609,7 +1609,7 @@ __global__ void ffbp_merge2_kernel_poly(const Tin *img0, const Tin *img1,
                     img, Nr[id], Ntheta[id], dri, dti, order, nu);
 
             float ref_sin, ref_cos;
-            sincospif(ref_phase * (rpz - dz) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
+            sincospif(ref_phase * (carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1p, rpz, dz)) - alias_fmod*(dri - idr), &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             pixel += v * ref;
         }
@@ -1744,7 +1744,7 @@ __global__ void ffbp_merge2_kernel_poly_weighted(
                     img, Nr_val, Ntheta_val, dri, dti, order, nu);
 
             float ref_sin, ref_cos;
-            const float phase_angle = fmaf(ref_phase, rpz - dz, -alias_fmod * (dri - idr)) * M_PI;
+            const float phase_angle = fmaf(ref_phase, carrier_range_diff(d, dorig0*cost + dorig1*sint, dorig0, dorig1, z0, z1 - zp, rpz, dz), -alias_fmod * (dri - idr)) * M_PI;
             __sincosf(phase_angle, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
 
