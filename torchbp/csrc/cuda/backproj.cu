@@ -1605,7 +1605,7 @@ __global__ void backprojection_cart_2d_grad_kernel(
 //
 // Grid:  (ceil(sweep_samples / (blockDim.x * NSAMP)), nsweeps, nbatch)
 // Block: (256, 1, 1)
-// Shared memory (bytes): (HAS_VEL ? 4 : 3) * blockDim.x * sizeof(float)
+// Shared memory (bytes): (HAS_VEL ? 5 : 4) * blockDim.x * sizeof(float)
 //
 // Each thread owns NSAMP consecutive output samples and accumulates
 // contributions from all pixels via cooperative tiling.
@@ -1629,7 +1629,8 @@ __global__ void projection_cart_2d_kernel(
           float x0, float dx, float y0, float dy, int Nx, int Ny, float d0,
           const float* __restrict__ g,
           float g_az0, float g_el0, float g_daz, float g_del, int g_naz, int g_nel,
-          int normalization) {
+          int normalization,
+          ProjCarrier pc) {
     const int j_base   = (blockIdx.x * blockDim.x + threadIdx.x) * NSAMP;
     const int i        = blockIdx.y;
     const int idbatch  = blockIdx.z;
@@ -1639,24 +1640,35 @@ __global__ void projection_cart_2d_kernel(
     // Shared memory layout (per block):
     //   [0..TILE)       sh_w_re  – pixel weight real part
     //   [TILE..2TILE)   sh_w_im  – pixel weight imaginary part
-    //   [2TILE..3TILE)  sh_tau (HAS_VEL=false) or sh_d (HAS_VEL=true)
-    //   [3TILE..4TILE)  sh_vel_proj (HAS_VEL=true only)
+    //   [2TILE..3TILE)  sh_tau (HAS_VEL=false) or sh_d + d0 (HAS_VEL=true)
+    //   [3TILE..4TILE)  sh_phi – carrier phase, half-cycles reduced mod 2
+    //   [4TILE..5TILE)  sh_vel_proj (HAS_VEL=true only)
     extern __shared__ float smem[];
     float* sh_w_re = smem;
     float* sh_w_im = smem + TILE;
-    float* sh_a    = smem + 2 * TILE;  // tau (!HAS_VEL) or d (HAS_VEL)
-    float* sh_b    = smem + 3 * TILE;  // vel_proj (HAS_VEL only)
+    float* sh_a    = smem + 2 * TILE;  // tau (!HAS_VEL) or d + d0 (HAS_VEL)
+    float* sh_phi  = smem + 3 * TILE;  // carrier phase
+    float* sh_b    = smem + 4 * TILE;  // vel_proj (HAS_VEL only)
 
-    // phase = tau * phase_slope  where  phase_slope = -2*gamma*j/fs - 2*fc
-    // Works for both HAS_VEL=false (tau constant per pixel) and HAS_VEL=true
-    // (tau_s computed from sh_a/sh_b in Phase 2 but multiplied by same slope).
+    // phase = tau * (-2*gamma*j/fs - 2*fc) [+ gamma*tau^2], split as
+    //   tau * phase_slope(j)      phase_slope = -2*gamma*j/fs, small, fp32
+    //   - 2*fc*tau                carrier, ~1e5 half-cycles at km range:
+    //                             evaluated per pixel in extended precision
+    //                             from d + d0 (proj_carrier_phase) and kept
+    //                             reduced mod 2 in sh_phi. Formed in fp32
+    //                             together with the chirp term it is tens
+    //                             of mrad off at km range.
+    // With HAS_VEL the range changes during the sweep, tau_s = 2*(D + b*jh)/c:
+    // the carrier of D is in sh_phi and the Doppler part -2*fc*2*b*jh/c is
+    // small and added per sample.
+    const float kc = 4.0f * fc / kC0;
     float phase_slopes[NSAMP];
     float s_re[NSAMP], s_im[NSAMP];
     #pragma unroll
     for (int s = 0; s < NSAMP; s++) {
         const int j = j_base + s;
         phase_slopes[s] = (j < sweep_samples)
-            ? (-2.0f * gamma * (float)j / fs - 2.0f * fc) : 0.0f;
+            ? (-2.0f * gamma * (float)j / fs) : 0.0f;
         s_re[s] = s_im[s] = 0.0f;
     }
 
@@ -1686,6 +1698,7 @@ __global__ void projection_cart_2d_kernel(
         // Phase 1: each thread computes geometry for one pixel in this tile
         const int p_idx = p_base + tid;
         float my_w_re = 0.0f, my_w_im = 0.0f, my_a = 0.0f, my_b = 0.0f;
+        float my_phi = 0.0f;
 
         if (p_idx < total_pixels) {
             const int px_y = p_idx % Ny;
@@ -1722,11 +1735,15 @@ __global__ void projection_cart_2d_kernel(
             my_w_re = w_img.real() * norm;
             my_w_im = w_img.imag() * norm;
 
+            float D;
+            my_phi = proj_carrier_phase(pc, x, pos_x, y, pos_y, z, pos_z, &D);
             if constexpr (HAS_VEL) {
-                my_a = d;
+                my_a = D;
                 my_b = (dpx * vx + dpy * vy + dpz * vz) / d / fs;
             } else {
-                my_a = 2.0f * (d + d0) / kC0;  // tau
+                my_a = 2.0f * D / kC0;  // tau
+                // RVP term gamma*tau^2: tau is constant per pixel here.
+                if constexpr (USE_RVP) my_phi += gamma * my_a * my_a;
             }
         }
 
@@ -1734,6 +1751,7 @@ __global__ void projection_cart_2d_kernel(
         sh_w_re[tid] = my_w_re;
         sh_w_im[tid] = my_w_im;
         sh_a[tid]    = my_a;
+        sh_phi[tid]  = my_phi;
         if constexpr (HAS_VEL) sh_b[tid] = my_b;
         __syncthreads();
 
@@ -1746,22 +1764,19 @@ __global__ void projection_cart_2d_kernel(
             const float wr = sh_w_re[k];
             const float wi = sh_w_im[k];
 
-            // RVP term: gamma*tau^2. For HAS_VEL=false, tau is constant per
-            // pixel so it can be hoisted out of the s-loop.
-            float rvp_nv = 0.0f;
-            if constexpr (!HAS_VEL && USE_RVP) rvp_nv = gamma * sh_a[k] * sh_a[k];
+            const float phi = sh_phi[k];
 
             float ss[NSAMP], cs[NSAMP];
             #pragma unroll
             for (int s = 0; s < NSAMP; s++) {
                 float phase;
                 if constexpr (HAS_VEL) {
-                    const float tau_s =
-                        2.0f * (sh_a[k] + d0 + sh_b[k] * j_half[s]) / kC0;
-                    phase = tau_s * phase_slopes[s];
+                    const float dj = sh_b[k] * j_half[s];
+                    const float tau_s = 2.0f * (sh_a[k] + dj) / kC0;
+                    phase = tau_s * phase_slopes[s] - kc * dj + phi;
                     if constexpr (USE_RVP) phase += gamma * tau_s * tau_s;
                 } else {
-                    phase = sh_a[k] * phase_slopes[s] + rvp_nv;
+                    phase = sh_a[k] * phase_slopes[s] + phi;
                 }
                 sincospif(phase, &ss[s], &cs[s]);
             }
@@ -1900,7 +1915,7 @@ __global__ void projection_nufft_geometry_kernel(
           float M_ext_f,
           const float* __restrict__ g,
           float g_az0, float g_el0, float g_daz, float g_del,
-          int g_naz, int g_nel, int normalization) {
+          int g_naz, int g_nel, int normalization, ProjCarrier pc) {
 
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= N) return;
@@ -1938,7 +1953,11 @@ __global__ void projection_nufft_geometry_kernel(
     const float wr = w_img.real() * norm;
     const float wi = w_img.imag() * norm;
 
-    const float tau   = 2.0f * (d + d0) / kC0;
+    // Carrier -2*fc*tau in extended precision from d + d0 (see
+    // proj_carrier_phase), reduced mod 2.
+    float D;
+    const float phi = proj_carrier_phase(pc, x, pos_s[0], y, pos_s[1], z, pos_s[2], &D);
+    const float tau   = 2.0f * D / kC0;
     const float nu_p  = gamma_f * tau / fs_f;
 
     // Grid position: u_p = M_ext - nu_p * M_ext
@@ -1947,9 +1966,12 @@ __global__ void projection_nufft_geometry_kernel(
 
     // Carrier phase: -2fc*tau [+ gamma*tau^2 if USE_RVP]
     // Centered extraction adds exp(-j*pi*nu_p*M) to amplitude for spectral centering
-    float phase = -2.0f * fc * tau;
+    float phase = phi;
     if constexpr (USE_RVP) phase += gamma_f * tau * tau;
-    phase -= nu_p * M_ext_f * 0.5f;  // add exp(-j*pi*nu_p*M), M = M_ext/2
+    // Centering: output sample j is IFFT bin k = j - M/2 (integer
+    // division, M = M_ext/2 samples), so the shift is 2*floor(M/2)
+    // half-cycles per unit nu_p. For odd M that is M - 1, not M.
+    phase -= nu_p * (2.0f * floorf(0.25f * M_ext_f));
     float cs, sn;
     sincospif(phase, &sn, &cs);
     A_re[p] = wr * cs - wi * sn;
@@ -2083,6 +2105,7 @@ at::Tensor projection_cart_2d_nufft_cuda(
     dim3 geom_grid = {(unsigned)((N + BLOCK - 1) / BLOCK), 1, 1};
     dim3 sprd_grid = {(unsigned)((N + BLOCK - 1) / BLOCK), 1, 1};
 
+    const ProjCarrier pc = make_proj_carrier(fc, d0);
     // Per-sweep geometry + spreading
     for (int64_t b = 0; b < nbatch; ++b) {
         const complex64_t* img_b  = img_raw  + b * N;
@@ -2102,7 +2125,7 @@ at::Tensor projection_cart_2d_nufft_cuda(
                     (float)x0, (float)dx, (float)y0, (float)dy, (int)Nx, (int)Ny,
                     (float)M_ext,
                     g_raw, (float)g_az0, (float)g_el0, (float)g_daz, (float)g_del,
-                    (int)g_naz, (int)g_nel, (int)normalization);
+                    (int)g_naz, (int)g_nel, (int)normalization, pc);
             } else {
                 projection_nufft_geometry_kernel<false>
                     <<<geom_grid, geom_tpb, 0, stream>>>(
@@ -2112,7 +2135,7 @@ at::Tensor projection_cart_2d_nufft_cuda(
                     (float)x0, (float)dx, (float)y0, (float)dy, (int)Nx, (int)Ny,
                     (float)M_ext,
                     g_raw, (float)g_az0, (float)g_el0, (float)g_daz, (float)g_del,
-                    (int)g_naz, (int)g_nel, (int)normalization);
+                    (int)g_naz, (int)g_nel, (int)normalization, pc);
             }
 
             // Spreading into the grid slice for this sweep
@@ -2244,8 +2267,9 @@ at::Tensor projection_cart_2d_cuda(
     const bool hv    = (vel_ptr != nullptr);
     const bool rv    = (bool)use_rvp;
 
-    // Shared memory: 3 arrays of BLOCK floats (!HAS_VEL) or 4 (HAS_VEL).
-    const size_t smem = (hv ? 4 : 3) * BLOCK * sizeof(float);
+    // Shared memory: 4 arrays of BLOCK floats (!HAS_VEL) or 5 (HAS_VEL).
+    const size_t smem = (hv ? 5 : 4) * BLOCK * sizeof(float);
+    const ProjCarrier pc = make_proj_carrier(fc, d0);
 
     dim3 tpb  = {static_cast<unsigned int>(BLOCK), 1, 1};
     dim3 grid = {
@@ -2260,7 +2284,7 @@ at::Tensor projection_cart_2d_cuda(
             (complex64_t*)img_ptr, dem_ptr, pos_ptr, vel_ptr, att_ptr, \
             (complex64_t*)data_ptr, sweep_samples, nsweeps, \
             fc, fs, gamma, x0, dx, y0, dy, Nx, Ny, d0, \
-            g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, normalization)
+            g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, normalization, pc)
 
     if      (!hv && !rv) { LAUNCH(false, false); }
     else if (!hv &&  rv) { LAUNCH(false, true);  }

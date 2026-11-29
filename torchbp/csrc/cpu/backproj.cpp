@@ -2677,7 +2677,8 @@ static void projection_nufft_spread_row_cpu(
           float W, bool use_rvp,
           const float* g,
           float g_az0, float g_el0, float g_daz, float g_del,
-          int g_naz, int g_nel, int normalization) {
+          int g_naz, int g_nel, int normalization,
+          const ProjCarrier &pc) {
 
     const float M_ext_f   = (float)M_ext;
     const float lut_scale = (float)(N_LUT - 1) * 2.0f / W;
@@ -2780,13 +2781,20 @@ static void projection_nufft_spread_row_cpu(
                 const float wr = img_q[2*q] * norm;
                 const float wi = img_q[2*q+1] * norm;
 
-                const float tau  = 2.0f * (d + d0) / kC0;
+                // Carrier -2*fc*tau in extended precision from d + d0 (see
+                // proj_carrier_phase), reduced mod 2.
+                float D;
+                const float phi = proj_carrier_phase(pc, x, pos_s[0], y, pos_y, z, pos_z, &D);
+                const float tau  = 2.0f * D / kC0;
                 const float nu_p = gamma * tau / fs;
 
                 // Carrier phase + centering term exp(-j pi nu_p M).
-                float phase = -2.0f * fc * tau;
+                float phase = phi;
                 phase += rvp_c * tau * tau;
-                phase -= nu_p * M_ext_f * 0.5f;
+                // Centering: output sample j is IFFT bin k = j - M/2 (integer
+                // division, M = M_ext/2 samples), so the shift is 2*floor(M/2)
+                // half-cycles per unit nu_p. For odd M that is M - 1, not M.
+                phase -= nu_p * (2.0f * floorf(0.25f * M_ext_f));
                 float sn, cs;
                 sincospi(phase, &sn, &cs);
 
@@ -2898,6 +2906,7 @@ at::Tensor projection_cart_2d_nufft_cpu(
     // See backprojection_cart_2d_cpu for why the team size is set explicitly.
     omp_set_num_threads(omp_get_num_procs());
 
+    const ProjCarrier pc = make_proj_carrier(fc, d0);
     // Each (batch, sweep) spreads into its own grid row -> no atomics.
 #pragma omp parallel for collapse(2)
     for (int b = 0; b < nbatch; b++) {
@@ -2909,7 +2918,8 @@ at::Tensor projection_cart_2d_nufft_cpu(
                 grid_ptr + (b * nsweeps + (size_t)i) * M_ext, lut_ptr,
                 N, Nx, Ny, M_ext, N_LUT,
                 fc, gamma, fs, d0, x0, dx, y0, dy, W, (bool)use_rvp,
-                g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, normalization);
+                g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, normalization,
+                pc);
         }
     }
 
@@ -2984,6 +2994,8 @@ static void projection_cart_2d_kernel_cpu(
           int g_nel,
           bool use_rvp,
           int normalization,
+          double fc_d,
+          double d0_d,
           int i,
           int idbatch) {
     if (i >= nsweeps) {
@@ -2993,9 +3005,14 @@ static void projection_cart_2d_kernel_cpu(
     const bool has_vel = (vel != nullptr);
     const int N = sweep_samples;
 
-    // IF slope coefficients: phase_slope(j) = s0 + s1*j.
-    const float s0 = -2.0f * fc;
-    const float s1 = -2.0f * gamma / fs;
+    // IF slope coefficients: phase_slope(j) = s0 + s1*j. The phase
+    // tau_s(j) * phase_slope(j) is ~1e5 half-cycles at km range (carrier
+    // -2*fc*tau), which in fp32 is tens of mrad off, so the per-pixel
+    // coefficients and the anchor phases are evaluated in double. Only the
+    // phasor recurrence between anchors runs in fp32.
+    const double c0d = 299792458.0;
+    const double s0 = -2.0 * fc_d;
+    const double s1 = -2.0 * (double)gamma / (double)fs;
 
     const float pos_x = pos[idbatch * nsweeps * 3 + i * 3 + 0];
     const float pos_y = pos[idbatch * nsweeps * 3 + i * 3 + 1];
@@ -3052,45 +3069,50 @@ static void projection_cart_2d_kernel_cpu(
         const complex64_t w(w_img.real() * norm, w_img.imag() * norm);
 
         // tau_s(j) = a0 + a1*j. Without velocity a1 = 0 (tau constant per pixel).
-        float a0, a1 = 0.0f;
+        const double ddx = (double)x - (double)pos_x;
+        const double ddy = (double)y - (double)pos_y;
+        const double ddz = (double)z - (double)pos_z;
+        const double Dd = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz) + d0_d;
+        double a0, a1 = 0.0;
         if (has_vel) {
             const float vel_proj = (dpx * vx + dpy * vy + dpz * vz) / d / fs;
-            a1 = 2.0f * vel_proj / kC0;
+            a1 = 2.0 * (double)vel_proj / c0d;
             // j_half = j - N/2, so a0 absorbs the -N/2 offset.
-            a0 = 2.0f * (d + d0) / kC0 - a1 * (0.5f * (float)N);
+            a0 = 2.0 * Dd / c0d - a1 * (0.5 * (double)N);
         } else {
-            a0 = 2.0f * (d + d0) / kC0;
+            a0 = 2.0 * Dd / c0d;
         }
 
         // phase(j) = A + B*j + C*j^2. B and C are small and computed directly so
         // the per-step phase increment stays accurate (no cancellation of the
-        // huge absolute phase). The anchor phase itself is evaluated from the
-        // factored form below to match the CUDA kernel bit-for-bit.
-        float B = a0 * s1 + a1 * s0;
-        float C = a1 * s1;
-        if (use_rvp) { B += 2.0f * gamma * a0 * a1; C += gamma * a1 * a1; }
+        // huge absolute phase).
+        double B = a0 * s1 + a1 * s0;
+        double C = a1 * s1;
+        if (use_rvp) { B += 2.0 * (double)gamma * a0 * a1; C += (double)gamma * a1 * a1; }
 
         // Second-difference phasor: d1 *= d2 each step (d2 == 1 when C == 0).
         float d2s, d2c;
-        sincospi(2.0f * C, &d2s, &d2c);
+        sincospi((float)(2.0 * C), &d2s, &d2c);
         const complex64_t d2c1(d2c, d2s);
 
         for (int j0 = 0; j0 < N; j0 += PROJ_RESYNC) {
             const int jend = (j0 + PROJ_RESYNC < N) ? j0 + PROJ_RESYNC : N;
 
             // Exact anchor phase at j0 (same expression as the per-sample form).
-            const float tau_s = a0 + a1 * (float)j0;
-            const float slope = s0 + s1 * (float)j0;
-            float phase0 = tau_s * slope;
-            if (use_rvp) phase0 += gamma * tau_s * tau_s;
+            const double tau_s = a0 + a1 * (double)j0;
+            const double slope = s0 + s1 * (double)j0;
+            double phase0 = tau_s * slope;
+            if (use_rvp) phase0 += (double)gamma * tau_s * tau_s;
+            phase0 -= 2.0 * std::rint(0.5 * phase0);
             float p0s, p0c;
-            sincospi(phase0, &p0s, &p0c);
+            sincospi((float)phase0, &p0s, &p0c);
             complex64_t P = w * complex64_t(p0c, p0s);  // weight folded in
 
             // First-difference phasor at j0: exp(i*pi*(phase(j0+1)-phase(j0))).
-            const float g0 = B + C * (2.0f * (float)j0 + 1.0f);
+            double g0 = B + C * (2.0 * (double)j0 + 1.0);
+            g0 -= 2.0 * std::rint(0.5 * g0);
             float g0s, g0c;
-            sincospi(g0, &g0s, &g0c);
+            sincospi((float)g0, &g0s, &g0c);
             complex64_t d1(g0c, g0s);
 
             if (has_vel) {
@@ -3226,6 +3248,7 @@ at::Tensor projection_cart_2d_cpu(
                           fc, fs, gamma, x0, dx, y0, dy, Nx, Ny, d0,
                           g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel,
                           (bool)use_rvp, normalization,
+                          fc, d0,
                           i, idbatch);
         }
     }

@@ -424,6 +424,63 @@ TBP_HOST_DEVICE static inline void grid_carrier_sincospi(const GridCarrier &g,
 #endif
 }
 
+// Carrier of the forward projection (raw FMCW data simulation) kernels:
+// -2*fc*tau half-cycles with tau = 2*(d + d0)/c, d the distance from the
+// platform to the pixel. It is ~1e5 half-cycles at km range, where the fp32
+// product (and the fp32 d + d0) is tens of mrad off, radians at 100 km. The
+// sample dependent part of the phase (chirp rate times tau) is small and
+// stays in fp32 in the kernels.
+struct ProjCarrier {
+    CarrierCoef car;      // c = -4*fc/c0 half-cycles per meter of d + d0
+    float d0_hi, d0_lo;
+};
+
+static inline ProjCarrier make_proj_carrier(double fc, double d0) {
+    ProjCarrier p;
+    p.car = make_carrier_coef(-4.0 * fc / 299792458.0, 0.0, 0.0);
+    p.d0_hi = (float)d0;
+    p.d0_lo = (float)(d0 - (double)p.d0_hi);
+    return p;
+}
+
+// Carrier phase in half-cycles, reduced to [-1, 1], of the pixel (x, y, z)
+// seen from (px, py, pz). *D_out = d + d0 rounded once to fp32.
+TBP_HOST_DEVICE static inline float proj_carrier_phase(const ProjCarrier &k,
+        float x, float px, float y, float py, float z, float pz, float *D_out) {
+#if defined(__CUDA_ARCH__)
+    float lx, ly, lz;
+    const float hx = diff_split(x, px, &lx);
+    const float hy = diff_split(y, py, &ly);
+    const float hz = diff_split(z, pz, &lz);
+    const float ec = __fmul_rn(2.0f, __fmaf_rn(hx, lx, __fmaf_rn(hy, ly, __fmul_rn(hz, lz))));
+    float h, he;
+    carrier_dist3_df(hx, hy, hz, ec, &h, &he);
+    // a + ae = d + d0
+    const float a = __fadd_rn(h, k.d0_hi);
+    const float bb = __fadd_rn(a, -h);
+    const float ae = __fadd_rn(
+            __fadd_rn(__fadd_rn(h, -__fadd_rn(a, -bb)), __fadd_rn(k.d0_hi, -bb)),
+            __fadd_rn(he, k.d0_lo));
+    float t = __fmul_rn(k.car.c_hi, a);
+    const float te = __fadd_rn(__fmaf_rn(k.car.c_hi, a, -t),
+            __fmaf_rn(k.car.c_hi, ae, __fmul_rn(k.car.c_lo, a)));
+    t = __fmaf_rn(-2.0f, rintf(0.5f * t), t);
+    const float v = __fadd_rn(t, te);
+    *D_out = __fadd_rn(a, ae);
+    return __fmaf_rn(-2.0f, rintf(0.5f * v), v);
+#else
+    const double dx = (double)x - (double)px;
+    const double dy = (double)y - (double)py;
+    const double dz = (double)z - (double)pz;
+    const double D = std::sqrt(dx * dx + dy * dy + dz * dz)
+        + (double)k.d0_hi + (double)k.d0_lo;
+    double v = ((double)k.car.c_hi + (double)k.car.c_lo) * D;
+    v -= 2.0 * std::rint(0.5 * v);
+    *D_out = (float)D;
+    return (float)v;
+#endif
+}
+
 // Carrier split of the polar backprojection kernels. The per-pulse phase
 // pi*ref*d - data_fmod*delta_r*(d + d0) is evaluated as
 //   loop_coef * (d - R0)                       inside the pulse loop (fp32)

@@ -2038,3 +2038,83 @@ class TestPointKernelPhasePrecision(TestCase):
     @requires_cuda
     def test_gpga_cuda(self):
         self._run_gpga("cuda")
+
+
+class TestProjectionPhasePrecision(TestCase):
+    """Forward projection (raw FMCW data simulation) against an fp64
+    evaluation of the same sum. The carrier -2*fc*tau is ~1e5 half-cycles at
+    km range; the kernels evaluate it in extended precision from d + d0.
+    What remains is the fp32 chirp term, below 1 mrad here."""
+
+    fc = 6e9
+    gamma = 100e6 / 1e-3
+    tsweep = 1e-3
+
+    def _run_case(self, device, x0, height, d0, fs, nsamples, vel_on, nufft,
+                  use_rvp):
+        g = torch.Generator().manual_seed(0)
+        n, nsweeps = 16, 8
+        # Grid coordinates exactly representable in fp32.
+        grid = {"x": (x0, x0 + 8.0), "y": (-4.0, 4.0), "nx": n, "ny": n}
+        img = torch.randn(n, n, dtype=torch.complex64, generator=g).to(device)
+        pos = torch.zeros(nsweeps, 3)
+        pos[:, 0] = 0.05 * torch.randn(nsweeps, generator=g)
+        pos[:, 1] = torch.linspace(-3, 3, nsweeps)
+        pos[:, 2] = height
+        pos = pos.to(device)
+        vel = None
+        if vel_on:
+            vel = torch.zeros(nsweeps, 3)
+            vel[:, 0] = 1.0
+            vel[:, 1] = 30.0
+            vel = vel.to(device)
+        if nufft:
+            out = torchbp.ops.projection_cart_2d_nufft(
+                img, pos, grid, self.fc, fs, self.gamma, nsamples, d0=d0,
+                use_rvp=use_rvp)
+        else:
+            out = torchbp.ops.projection_cart_2d(
+                img, pos, grid, self.fc, fs, self.gamma, nsamples, d0=d0,
+                use_rvp=use_rvp, vel=vel)
+        out = out.reshape(nsweeps, nsamples).to(torch.complex128)
+
+        xs = x0 + 0.5 * torch.arange(n, dtype=torch.float64, device=device)
+        ys = -4.0 + 0.5 * torch.arange(n, dtype=torch.float64, device=device)
+        points = torch.stack([xs[:, None].expand(n, n), ys[None].expand(n, n),
+                              torch.zeros(n, n, dtype=torch.float64, device=device)],
+                             -1).reshape(-1, 3)
+        dp = points[None] - pos.double()[:, None]
+        d = torch.sqrt((dp ** 2).sum(-1))
+        w = img.reshape(-1).to(torch.complex128)[None] / d ** 2
+        j = torch.arange(nsamples, dtype=torch.float64, device=device)[None, None, :]
+        b = torch.zeros_like(d)
+        if vel_on:
+            b = (dp * vel.double()[:, None]).sum(-1) / d / fs
+        tau = 2 * (d[..., None] + d0 + b[..., None] * (j - nsamples / 2)) / C0
+        ph = tau * (-2 * self.gamma * j / fs - 2 * self.fc)
+        if use_rvp:
+            ph = ph + self.gamma * tau * tau
+        ref = (w[..., None] * torch.exp(1j * math.pi * ph)).sum(1)
+        m = ref.abs() > 0.5 * ref.abs().median()
+        return 1e3 * torch.angle(out * ref.conj())[m].pow(2).mean().sqrt().item()
+
+    def _run(self, device):
+        # 1.2 km, and 100 km with the dechirp reference at 100 km.
+        for x0, height, d0, rmax in ((1200.0, 150.0, 0.0, 1300.0),
+                                     (100000.0, 8000.0, -100000.0, 500.0)):
+            fs = 2.5 * 2 * rmax / C0 * self.gamma
+            nsamples = int(fs * self.tsweep)
+            for vel_on, use_rvp in ((False, True), (True, True), (False, False)):
+                self.assertLess(self._run_case(
+                    device, x0, height, d0, fs, nsamples, vel_on, False, use_rvp), 1.0)
+            # NUFFT path, even and odd sample counts.
+            for ns in (nsamples, nsamples + 1):
+                self.assertLess(self._run_case(
+                    device, x0, height, d0, fs, ns, False, True, True), 1.5)
+
+    def test_cpu(self):
+        self._run("cpu")
+
+    @requires_cuda
+    def test_cuda(self):
+        self._run("cuda")
