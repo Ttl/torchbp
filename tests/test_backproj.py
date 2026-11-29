@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import math
 import torch
 import numpy as np
 from torch.testing._internal.common_utils import TestCase
@@ -1770,3 +1771,127 @@ class TestFcConvention(TestCase):
 @requires_cuda
 class TestFcConventionCuda(TestFcConvention):
     device = "cuda"
+
+
+class TestBackprojectionPolarPhasePrecision(TestCase):
+    """Phase of the polar backprojection against an fp64 evaluation of the
+    same sum at km range and C band, where the phase of the fp32 distance
+    itself is tens of mrad off. The kernels accumulate on the difference to
+    a per-pixel reference distance and apply its carrier in extended
+    precision, so the result must match to well below 1 mrad."""
+
+    fc = 6e9
+    r_res = 0.4
+    d0 = 0.3
+    data_fmod = -1.1
+    alias_fmod = 0.7
+    grid = {"r": (1200.0, 1500.0), "theta": (-0.3, 0.3), "nr": 24, "ntheta": 16}
+    height = 150.0
+    # Phase slope of the data along range, rad per sample.
+    data_slope = 0.002
+
+    def _scene(self, device):
+        g = torch.Generator().manual_seed(0)
+        nsweeps, nsamples = 96, 4096
+        # Smooth along range (random phase per sweep) so that the fp32
+        # rounding of the interpolation fraction does not mask the carrier
+        # phase error under test.
+        i = torch.arange(nsamples, dtype=torch.float64)[None, :]
+        ph = 2 * math.pi * torch.rand(nsweeps, 1, generator=g, dtype=torch.float64)
+        data = ((1 + 0.3 * torch.cos(0.01 * i))
+                * torch.exp(1j * (self.data_slope * i + ph))).to(torch.complex64)
+        pos = torch.zeros(nsweeps, 3)
+        pos[:, 0] = 0.05 * torch.randn(nsweeps, generator=g)
+        pos[:, 1] = torch.linspace(-3.0, 3.0, nsweeps)
+        pos[:, 2] = self.height + 0.05 * torch.randn(nsweeps, generator=g)
+        # DEM on the image grid: the bilinear lookup lands on the samples.
+        dem = (30.0 * torch.rand(self.grid["nr"], self.grid["ntheta"],
+                                 generator=g)).float()
+        return data.to(device), pos.to(device), dem.to(device)
+
+    def _reference(self, data, pos, dem, dealias):
+        """fp64 backprojection with linear range interpolation on the fp32
+        grid coordinates."""
+        g = self.grid
+        f32 = torch.float32
+        r0, r1 = g["r"]
+        t0, t1 = g["theta"]
+        r = (torch.tensor(r0, dtype=f32) + torch.arange(g["nr"], dtype=f32)
+             * torch.tensor((r1 - r0) / g["nr"], dtype=f32)).double()[:, None]
+        t = (torch.tensor(t0, dtype=f32) + torch.arange(g["ntheta"], dtype=f32)
+             * torch.tensor((t1 - t0) / g["ntheta"], dtype=f32)).double()[None, :]
+        x = (r * torch.sqrt(1 - t * t))[None]
+        y = (r * t)[None]
+        z = dem.double().cpu()[None] if dem is not None else torch.zeros(1, 1, 1, dtype=torch.float64)
+        p = pos.double().cpu()
+        D = data.cpu().to(torch.complex128)
+        px, py, pz = (p[:, i][:, None, None] for i in range(3))
+        d = torch.sqrt((x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2)
+        sx = (d + self.d0) / self.r_res
+        i0 = sx.floor().long()
+        fr = sx - i0
+        n = D.shape[0]
+        idx = torch.arange(n)[:, None, None].expand_as(i0)
+        s = D[idx, i0] * (1 - fr) + D[idx, i0 + 1] * fr
+        k = 4 * math.pi * self.fc / C0
+        img = (s * torch.exp(1j * (k * d - self.data_fmod * sx))).sum(0)
+        if dealias:
+            # Same expression as the op wrapper: a different fp32 summation
+            # order moves z0 by an ulp, 0.4 mrad of carrier here.
+            z0 = torch.mean(pos[..., 2]).item()
+            R0 = torch.sqrt(r * r + (z0 - z[0]) ** 2)
+            n_r = torch.arange(g["nr"], dtype=torch.float64)[:, None]
+            img = img * torch.exp(1j * (-k * R0 + self.alias_fmod * n_r))
+        return img
+
+    def _phase_rms_mrad(self, img, ref):
+        img = img.cpu().to(torch.complex128)
+        # Pixels where the pulses do not cancel.
+        m = ref.abs() > ref.abs().median()
+        self.assertLess(((img.abs() - ref.abs()).abs() / ref.abs())[m].max().item(), 1e-3)
+        return 1e3 * torch.angle(img * ref.conj())[m].pow(2).mean().sqrt().item()
+
+    def _run(self, device):
+        data, pos, dem = self._scene(device)
+        for use_dem in (False, True):
+            dem_i = dem if use_dem else None
+            for dealias in (False, True):
+                ref = self._reference(data, pos, dem_i, dealias)
+                img = torchbp.ops.backprojection_polar_2d(
+                    data, self.grid, self.fc, self.r_res, pos, d0=self.d0,
+                    dealias=dealias, data_fmod=self.data_fmod,
+                    alias_fmod=self.alias_fmod, dem=dem_i)[0]
+                self.assertLess(self._phase_rms_mrad(img, ref), 0.5)
+            # The standalone dealias op applies the identical carrier.
+            plain = torchbp.ops.backprojection_polar_2d(
+                data, self.grid, self.fc, self.r_res, pos, d0=self.d0,
+                data_fmod=self.data_fmod, dem=dem_i)[0]
+            origin = torch.tensor([0.0, 0.0, pos[:, 2].mean().item()], device=device)
+            dealiased = torchbp.util.bp_polar_range_dealias(
+                plain, origin, self.fc, self.grid,
+                alias_fmod=self.alias_fmod, dem=dem_i)
+            ref = self._reference(data, pos, dem_i, True)
+            self.assertLess(self._phase_rms_mrad(dealiased, ref), 0.5)
+
+    def test_cpu(self):
+        self._run("cpu")
+
+    @requires_cuda
+    def test_cuda(self):
+        self._run("cuda")
+
+
+class TestBackprojectionPolarPhasePrecisionLongRange(
+        TestBackprojectionPolarPhasePrecision):
+    """Same at 100 km with a high platform, a data window (negative d0) and
+    data with a phase slope along range. This adds two terms that grow with
+    range: the reference distance must use the platform height also without
+    dealias (ground range is hundreds of meters from the true distance), and
+    the range sample index must not be formed from the fp32 distance (its
+    millimeter rounding is shared by all pulses of a pixel and multiplies
+    the phase slope of the data)."""
+
+    grid = {"r": (100000.0, 100300.0), "theta": (-0.002, 0.002), "nr": 24, "ntheta": 16}
+    height = 8000.0
+    d0 = -100300.123
+    data_slope = 0.8

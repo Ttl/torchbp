@@ -78,11 +78,19 @@ def _prepare_backprojection_polar_2d_args(
         if att.shape != expected_shape:
             raise ValueError(f"att must have shape {expected_shape} when g is provided, got {att.shape}")
 
-    z0 = 0
-    if dealias:
-        if nbatch != 1:
-            raise ValueError("Only nbatch=1 supported with dealias")
-        z0 = torch.mean(pos[..., 2])
+    if dealias and nbatch != 1:
+        raise ValueError("Only nbatch=1 supported with dealias")
+    # Reference height of the kernel's per-pixel reference distance. With
+    # dealias it defines the range-dealias carrier. Without it the image
+    # does not depend on it and the mean platform height only keeps the
+    # fp32 phase accurate: the kernel accumulates on the difference to the
+    # reference distance, which should be small. Rounded to whole meters
+    # there so that the reference (and with it the fp32 rounding of every
+    # pulse) does not follow small position changes, e.g. finite difference
+    # gradients.
+    z0 = torch.mean(pos[..., 2].detach())
+    if not dealias:
+        z0 = torch.round(z0)
 
     return (data, pos, att, nbatch, sweep_samples, nsweeps, fc, r_res,
             r0, dr, theta0, dtheta, nr, ntheta, d0, dealias, z0,

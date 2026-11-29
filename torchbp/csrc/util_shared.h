@@ -124,6 +124,190 @@ TBP_HOST_DEVICE static inline T carrier_range_diff(T d, T proj, T o0, T o1,
     return den > 0 ? e / den : T(0);
 }
 
+// Coefficients of a per-pixel carrier exp(j*pi*(c*R + f*n + off)), R the
+// distance from the image origin to the pixel in meters and n the range bin
+// index. c (half-cycles per meter) and f (half-cycles per bin) are
+// double-float (hi + lo) pairs: c*R reaches ~1e5 half-cycles at km ranges,
+// where an fp32 coefficient alone is tens of mrad off.
+struct CarrierCoef {
+    float c_hi, c_lo;
+    float f_hi, f_lo;
+    float off;
+};
+
+static inline CarrierCoef make_carrier_coef(double c, double f, double off) {
+    CarrierCoef k;
+    k.c_hi = (float)c;
+    k.c_lo = (float)(c - (double)k.c_hi);
+    k.f_hi = (float)f;
+    k.f_lo = (float)(f - (double)k.f_hi);
+    // Constant term reduced modulo 2 in double: with a data window offset
+    // (large d0) it reaches ~1e5 half-cycles, which fp32 rounds by mrads.
+    k.off = (float)(off - 2.0 * std::rint(0.5 * off));
+    return k;
+}
+
+// (sin, cos) of the carrier pi*(c*sqrt(r^2 + zz^2 + e) + f*n + off) to
+// ~1e-5 rad at any range. Evaluated once per pixel, so unlike the per-pulse
+// rounding of a backprojection sum its error does not average out: in plain
+// fp32 the rounding of r^2, of the square root and of the ~1e5 half-cycle
+// product each cost several mrad at km ranges and C band. e is an optional
+// small correction to the squared distance (origin offset terms).
+// Host code uses double. Device code uses double-float arithmetic on fp32
+// (consumer GPUs run fp64 at a small fraction of the fp32 rate, and this
+// runs for every pixel of every FFBP subaperture image); the explicitly
+// rounded intrinsics keep --use_fast_math from contracting the error-free
+// transforms.
+#if defined(__CUDA_ARCH__)
+// h + he = sqrt(r^2 + zz^2 + e) in double-float.
+TBP_HOST_DEVICE static inline void carrier_dist_df(float r, float zz, float e,
+        float *h_out, float *he_out) {
+    // s2 + lo = r^2 + zz^2 + e
+    const float p = __fmul_rn(r, r);
+    const float pe = __fmaf_rn(r, r, -p);
+    const float q = __fmul_rn(zz, zz);
+    const float qe = __fmaf_rn(zz, zz, -q);
+    const float s = __fadd_rn(p, q);
+    float bb = __fadd_rn(s, -p);
+    const float se = __fadd_rn(__fadd_rn(p, -__fadd_rn(s, -bb)), __fadd_rn(q, -bb));
+    const float s2 = __fadd_rn(s, e);
+    bb = __fadd_rn(s2, -s);
+    const float se2 = __fadd_rn(__fadd_rn(s, -__fadd_rn(s2, -bb)), __fadd_rn(e, -bb));
+    const float lo = __fadd_rn(__fadd_rn(se, se2), __fadd_rn(pe, qe));
+    // One Newton correction with the exact residual, so the accuracy of the
+    // sqrt intrinsic itself does not matter.
+    float h = 0.0f, he = 0.0f;
+    if (s2 > 0.0f) {
+        h = sqrtf(s2);
+        he = __fdiv_rn(__fadd_rn(__fmaf_rn(-h, h, s2), lo), __fadd_rn(h, h));
+    }
+    *h_out = h;
+    *he_out = he;
+}
+#endif
+
+TBP_HOST_DEVICE static inline void carrier_sincospi(const CarrierCoef &k,
+        float r, float zz, float e, int n, float *sn, float *cs) {
+#if defined(__CUDA_ARCH__)
+    float h, he;
+    carrier_dist_df(r, zz, e, &h, &he);
+    // c*R and f*n with their rounding errors, each reduced modulo 2 exactly
+    // before the small terms are added.
+    float t = __fmul_rn(k.c_hi, h);
+    const float te = __fadd_rn(__fmaf_rn(k.c_hi, h, -t),
+            __fmaf_rn(k.c_hi, he, __fmul_rn(k.c_lo, h)));
+    const float fn = (float)n;
+    float u = __fmul_rn(k.f_hi, fn);
+    const float ue = __fmaf_rn(k.f_hi, fn, -u) + k.f_lo * fn;
+    t = __fmaf_rn(-2.0f, rintf(0.5f * t), t);
+    u = __fmaf_rn(-2.0f, rintf(0.5f * u), u);
+    sincospif(__fadd_rn(__fadd_rn(t, u), __fadd_rn(__fadd_rn(te, ue), k.off)), sn, cs);
+#else
+    const double s = (double)r * r + (double)zz * zz + (double)e;
+    const double R = std::sqrt(s > 0.0 ? s : 0.0);
+    double a = ((double)k.c_hi + (double)k.c_lo) * R
+        + ((double)k.f_hi + (double)k.f_lo) * n + (double)k.off;
+    a -= 2.0 * std::rint(0.5 * a);
+    sincospi<float>((float)a, sn, cs);
+#endif
+}
+
+// Height difference zz = z0 - z for carrier_sincospi with the fp32 rounding
+// of the subtraction added to *e as a correction of the squared distance
+// (2*zz*err). At a platform height of several km the rounding is ~1e-4 m,
+// mrads of carrier through zz / R.
+TBP_HOST_DEVICE static inline float carrier_height(float z0, float z, float *e) {
+#if defined(__CUDA_ARCH__)
+    const float zz = __fadd_rn(z0, -z);
+    const float bb = __fadd_rn(zz, -z0);
+    const float err = __fadd_rn(__fadd_rn(z0, -__fadd_rn(zz, -bb)), __fadd_rn(-z, -bb));
+    *e = __fmaf_rn(__fadd_rn(zz, zz), err, *e);
+    return zz;
+#else
+    const float zz = z0 - z;
+    const double err = ((double)z0 - (double)z) - (double)zz;
+    *e = (float)((double)*e + 2.0 * (double)zz * err);
+    return zz;
+#endif
+}
+
+// Range sample index of a pixel's reference distance,
+// (sqrt(r^2 + zz^2) + d0) / r_res, rounded once to fp32. The backprojection
+// pulse loop adds (d - R0) / r_res to it. Forming the index from the fp32
+// distance d instead rounds r^2 + zz^2 (shared by all pulses of the pixel,
+// so it does not average) and d + d0: millimeters at 100 km, which shows as
+// phase wherever the data has a phase slope along range. 1 / r_res and d0
+// are double-float pairs like the carrier coefficients.
+struct RangeIndexCoef {
+    float inv_hi, inv_lo;
+    float d0_hi, d0_lo;
+};
+
+static inline RangeIndexCoef make_range_index_coef(double r_res, double d0) {
+    RangeIndexCoef k;
+    const double inv = 1.0 / r_res;
+    k.inv_hi = (float)inv;
+    k.inv_lo = (float)(inv - (double)k.inv_hi);
+    k.d0_hi = (float)d0;
+    k.d0_lo = (float)(d0 - (double)k.d0_hi);
+    return k;
+}
+
+TBP_HOST_DEVICE static inline float range_index_base(const RangeIndexCoef &k,
+        float r, float zz) {
+#if defined(__CUDA_ARCH__)
+    float h, he;
+    carrier_dist_df(r, zz, 0.0f, &h, &he);
+    // a + ae = R0 + d0
+    const float a = __fadd_rn(h, k.d0_hi);
+    const float bb = __fadd_rn(a, -h);
+    const float ae = __fadd_rn(
+            __fadd_rn(__fadd_rn(h, -__fadd_rn(a, -bb)), __fadd_rn(k.d0_hi, -bb)),
+            __fadd_rn(he, k.d0_lo));
+    const float p = __fmul_rn(a, k.inv_hi);
+    const float pe = __fadd_rn(__fmaf_rn(a, k.inv_hi, -p),
+            __fmaf_rn(ae, k.inv_hi, __fmul_rn(a, k.inv_lo)));
+    return __fadd_rn(p, pe);
+#else
+    const double R = std::sqrt((double)r * r + (double)zz * zz);
+    return (float)((R + (double)k.d0_hi + (double)k.d0_lo)
+            * ((double)k.inv_hi + (double)k.inv_lo));
+#endif
+}
+
+// Carrier split of the polar backprojection kernels. The per-pulse phase
+// pi*ref*d - data_fmod*delta_r*(d + d0) is evaluated as
+//   loop_coef * (d - R0)                       inside the pulse loop (fp32)
+//   + pi*(c*R0 + f*n + off)                     once per pixel (car)
+// where R0 is the distance from the frame origin (height z0) to the pixel.
+// Any z0 gives the same image; the mean platform height keeps d - R0 small.
+// The range sample index is split the same way (idx, see RangeIndexCoef).
+// d - R0 is computed from the small platform offset terms (difference of
+// squares over d + R0), so the loop never forms the phase of a km-scale
+// distance in fp32. With dealias the range-dealias carrier
+// exp(-j*pi*ref*R0 + j*alias_fmod*n) references the same R0, so it is folded
+// into c and f and the carrier frequency cancels in double on the host.
+struct BpCarrier {
+    float loop_coef;     // rad per meter
+    float loop_coef_hc;  // half-cycles per meter
+    CarrierCoef car;
+    RangeIndexCoef idx;  // sample index of R0
+};
+
+static inline BpCarrier make_bp_carrier(double fc, double r_res, double d0,
+        double data_fmod, double alias_fmod, bool dealias) {
+    const double pi = 3.14159265358979323846;
+    const double ref = 4.0 * fc / 299792458.0;
+    const double fm = data_fmod / pi / r_res;
+    BpCarrier b;
+    b.loop_coef = (float)(pi * (ref - fm));
+    b.loop_coef_hc = (float)(ref - fm);
+    b.car = make_carrier_coef(dealias ? -fm : ref - fm,
+                              dealias ? alias_fmod / pi : 0.0, -fm * d0);
+    b.idx = make_range_index_coef(r_res, d0);
+    return b;
+}
+
 TBP_HOST_DEVICE static inline float lanczos_kernel(float x, float a) {
     // |x| >= a is ensured by calling code
     if (x == 0.0f) {

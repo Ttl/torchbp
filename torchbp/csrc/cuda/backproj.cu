@@ -82,7 +82,8 @@ __global__ void backprojection_polar_2d_kernel(
           int sweep_samples,
           int nsweeps,
           float phase_coef,
-          float phase_offset,
+          CarrierCoef car,
+          RangeIndexCoef ric,
           float delta_r,
           float r0,
           float dr,
@@ -91,10 +92,7 @@ __global__ void backprojection_polar_2d_kernel(
           int Nr,
           int Ntheta,
           float d0,
-          int dealias,
           float z0,
-          float dealias_coef,
-          float dealias_fmod,
           const float* __restrict__ g,
           float g_az0,
           float g_el0,
@@ -129,12 +127,16 @@ __global__ void backprojection_polar_2d_kernel(
     const float cos_theta = sqrtf(fmaxf(0.0f, 1.0f - sin_theta * sin_theta));
 
     // Coordinate storage for the pixels
+    // R0 is the distance from the frame origin (0, 0, z0) to the pixel:
+    // the pulse loop works on d - R0 (see make_bp_carrier).
     float r[PIXELS_PER_THREAD];
-    float r2[PIXELS_PER_THREAD];
     float x[PIXELS_PER_THREAD];
     float y[PIXELS_PER_THREAD];
     float z[PIXELS_PER_THREAD];
-    float rz2[PIXELS_PER_THREAD];
+    float R0sq[PIXELS_PER_THREAD];
+    float R0[PIXELS_PER_THREAD];
+    // Range sample index of R0; the loop adds (d - R0) * delta_r.
+    float s0[PIXELS_PER_THREAD];
     float pixel_re[PIXELS_PER_THREAD] = {0};
     float pixel_im[PIXELS_PER_THREAD] = {0};
     float w_sum2[PIXELS_PER_THREAD] = {0};
@@ -156,9 +158,9 @@ __global__ void backprojection_polar_2d_kernel(
     for(int k=0; k<PIXELS_PER_THREAD; ++k) {
         if(idr_base + k < Nr) {
             r[k] = r0 + (idr_base + k) * dr;
-            r2[k] = r[k] * r[k];
             x[k] = r[k] * cos_theta;
             y[k] = r[k] * sin_theta;
+            float zz = z0;
             if constexpr (HasDem) {
                 const float fr = (idr_base + k) * dem_r_scale;
                 const int ir0 = min((int)fr, dem_nr - 1);
@@ -171,8 +173,11 @@ __global__ void backprojection_polar_2d_kernel(
                 const float za = fmaf(dem_wt, z01 - z00, z00);
                 const float zb = fmaf(dem_wt, z11 - z10, z10);
                 z[k] = fmaf(wr, zb - za, za);
-                rz2[k] = fmaf(z[k], z[k], r2[k]);
+                zz = z0 - z[k];
             }
+            R0sq[k] = fmaf(zz, zz, r[k] * r[k]);
+            R0[k] = sqrtf(R0sq[k]);
+            s0[k] = range_index_base(ric, r[k], zz);
         }
     }
 
@@ -188,11 +193,6 @@ __global__ void backprojection_polar_2d_kernel(
         inv_g_daz = 1.0f / g_daz;
     }
 
-    // Fused phase coefficient: phase = phase_coef * (d + d0) + phase_offset2
-    // where phase_offset2 = phase_offset - phase_coef * d0
-    // This way we compute d_eff = d + d0 once and use it for both sx and phase
-    const float phase_offset2 = phase_offset - phase_coef * d0;
-
     for (int i = 0; i < nsweeps; i++) {
         // Load pos directly via __ldg (L1 cached, broadcast across warp)
         const int pos_idx = pos_batch_offset + i * 3;
@@ -200,8 +200,9 @@ __global__ void backprojection_polar_2d_kernel(
         float pos_y = __ldg(&pos[pos_idx + 1]);
         float pos_z = __ldg(&pos[pos_idx + 2]);
 
-        float pz2 = pos_z * pos_z;
-        float pn2 = fmaf(pos_x, pos_x, fmaf(pos_y, pos_y, pz2));
+        // |p|^2 - z0^2: the pulse part of d^2 - R0^2.
+        const float pzd = pos_z - z0;
+        const float pn2 = fmaf(pos_x, pos_x, fmaf(pos_y, pos_y, pzd * (pos_z + z0)));
         int sweep_offset = data_batch_stride + i * sweep_samples;
 
         float att_el, att_az;
@@ -226,18 +227,20 @@ __global__ void backprojection_polar_2d_kernel(
             // from a virtual Cartesian point would instead jump the phase
             // rate to ~2k*r at the fold.
             // With a DEM the pixel is at (x, y, z): d^2 gains z^2 - 2*z*p_z.
-            float d_sq;
+            // Evaluated as d^2 = R0^2 + e with e = d^2 - R0^2 built from the
+            // platform offset terms only: e is small next to r^2, so d - R0
+            // = e / (d + R0) keeps full relative precision where the
+            // difference of the two fp32 distances would be down to ~1e-4 m
+            // (tens of mrad of carrier phase) at km ranges.
+            float e = fmaf(-2.0f * x[k], pos_x, fmaf(-2.0f * y[k], pos_y, pn2));
             if constexpr (HasDem) {
-                d_sq = fmaf(-2.0f * x[k], pos_x, fmaf(-2.0f * y[k], pos_y,
-                            fmaf(-2.0f * z[k], pos_z, rz2[k] + pn2)));
-            } else {
-                d_sq = fmaf(-2.0f * x[k], pos_x, fmaf(-2.0f * y[k], pos_y, r2[k] + pn2));
+                e = fmaf(-2.0f * z[k], pzd, e);
             }
-            float d = sqrtf(fmaxf(d_sq, 0.0f));
+            float d = sqrtf(fmaxf(R0sq[k] + e, 0.0f));
 
-            // Compute d_eff once, use for both sx and phase
-            float d_eff = d + d0;
-            float sx = delta_r * d_eff;
+            // d - R0, used for both the sample index and the phase.
+            const float delta = __fdividef(e, fmaxf(d + R0[k], 1e-30f));
+            float sx = fmaf(delta_r, delta, s0[k]);
 
             // Bounds check and interpolation
             float s_re, s_im;
@@ -292,7 +295,7 @@ __global__ void backprojection_polar_2d_kernel(
             if (valid_sample) {
 
                 float ref_sin, ref_cos;
-                __sincosf(fmaf(phase_coef, d_eff, phase_offset2), &ref_sin, &ref_cos);
+                __sincosf(phase_coef * delta, &ref_sin, &ref_cos);
 
                 if constexpr (HasAntennaPattern) {
                     float look_angle;
@@ -361,29 +364,24 @@ __global__ void backprojection_polar_2d_kernel(
                 }
             }
 
-            if (dealias) {
-                // Without a DEM: range-row-only carrier (also for guard band
-                // pixels |theta| > 1 where x^2 + y^2 != r^2). With a DEM the
-                // carrier is always referenced to the DEM height instead of
-                // the z = 0 plane: a flat-plane carrier would leave a
-                // terrain-dependent residual whose local frequency aliases
-                // the image spectrum on any significant topography.
-                // bp_polar_range_dealias/alias with the same dem apply/remove
-                // the identical carrier.
-                // Same expression shapes as polar_range_dealias_kernel, and
-                // exactly-reduced half-cycle sincospif instead of __sincosf:
-                // the carrier argument is ~1e4 rad, where the fast intrinsic
-                // loses several mrad. Once per pixel, off the per-sweep hot
-                // path, so the accurate version costs nothing.
-                float dd;
+            // Per-pixel carrier of the reference distance R0 that the pulse
+            // loop left out, with the range-dealias carrier folded in when
+            // dealias is set (see make_bp_carrier). Without a DEM R0 depends
+            // on the range row only (also for guard band pixels |theta| > 1
+            // where x^2 + y^2 != r^2). With a DEM it is referenced to the DEM
+            // height instead of the z = 0 plane: a flat-plane carrier would
+            // leave a terrain-dependent residual whose local frequency
+            // aliases the image spectrum on any significant topography.
+            // bp_polar_range_dealias/alias with the same dem apply/remove
+            // the identical dealias carrier.
+            {
+                float zz = z0;
+                float ec = 0.0f;
                 if constexpr (HasDem) {
-                    const float zz = z0 - z[k];
-                    dd = sqrtf(r2[k] + zz * zz);
-                } else {
-                    dd = sqrtf(r2[k] + z0*z0);
+                    zz = carrier_height(z0, z[k], &ec);
                 }
                 float ref_sin, ref_cos;
-                sincospif(dealias_coef * dd + dealias_fmod * (idr_base + k), &ref_sin, &ref_cos);
+                carrier_sincospi(car, r[k], zz, ec, idr_base + k, &ref_sin, &ref_cos);
                 complex64_t ref = {ref_cos, ref_sin};
                 pixel *= ref;
             }
@@ -2289,13 +2287,9 @@ at::Tensor backprojection_polar_2d_cuda(
 	const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
 
-    // Precompute phase coefficients with PI multiplied in
-    const float phase_coef = (ref_phase - (data_fmod / kPI) * delta_r) * kPI;
-    const float phase_offset = -(data_fmod / kPI) * delta_r * d0 * kPI;
-    // Half-cycle units for the exactly-reduced sincospif in the dealias
-    // epilogue (matches the CPU kernel and polar_range_dealias).
-    const float dealias_coef = -ref_phase;
-    const float dealias_fmod = alias_fmod / kPI;
+    // Pulse-loop coefficient and per-pixel carrier (see make_bp_carrier).
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, alias_fmod, dealias);
+    const float phase_coef = bpc.loop_coef;
 
 	dim3 thread_per_block = {256, 1};
     constexpr int pixels_per_thread = 4;
@@ -2317,9 +2311,9 @@ at::Tensor backprojection_polar_2d_cuda(
               <<<block_count, thread_per_block, 0, stream>>>( \
                       (T*)data_ptr, pos_ptr, att_ptr, (complex64_t*)img_ptr, \
                       sweep_samples, nsweeps, \
-                      phase_coef, phase_offset, delta_r, \
+                      phase_coef, bpc.car, bpc.idx, delta_r, \
                       r0, dr, theta0, dtheta, Nr, Ntheta, \
-                      d0, dealias, z0, dealias_coef, dealias_fmod, \
+                      d0, z0, \
                       g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, g_tex, \
                       dem_ptr, dem_r_scale, dem_theta_scale, dem_nr, dem_ntheta)
     #define LAUNCH_KERNEL_DEM(T, has_antenna, do_normalize) \
@@ -2666,13 +2660,9 @@ at::Tensor backprojection_polar_2d_lanczos_cuda(
 	const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
 
-    // Precompute phase coefficients with PI multiplied in
-    const float phase_coef = (ref_phase - (data_fmod / kPI) * delta_r) * kPI;
-    const float phase_offset = -(data_fmod / kPI) * delta_r * d0 * kPI;
-    // Half-cycle units for the exactly-reduced sincospif in the dealias
-    // epilogue (matches the CPU kernel and polar_range_dealias).
-    const float dealias_coef = -ref_phase;
-    const float dealias_fmod = alias_fmod / kPI;
+    // Pulse-loop coefficient and per-pixel carrier (see make_bp_carrier).
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, alias_fmod, dealias);
+    const float phase_coef = bpc.loop_coef;
 
 	dim3 thread_per_block = {256, 1};
     constexpr int pixels_per_thread = 4;
@@ -2694,9 +2684,9 @@ at::Tensor backprojection_polar_2d_lanczos_cuda(
               <<<block_count, thread_per_block, 0, stream>>>( \
                       (T*)data_ptr, pos_ptr, att_ptr, (complex64_t*)img_ptr, \
                       sweep_samples, nsweeps, \
-                      phase_coef, phase_offset, delta_r, \
+                      phase_coef, bpc.car, bpc.idx, delta_r, \
                       r0, dr, theta0, dtheta, Nr, Ntheta, \
-                      d0, dealias, z0, dealias_coef, dealias_fmod, \
+                      d0, z0, \
                       g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, g_tex, \
                       dem_ptr, dem_r_scale, dem_theta_scale, dem_nr, dem_ntheta, \
                       order)
@@ -2823,13 +2813,9 @@ at::Tensor backprojection_polar_2d_knab_cuda(
     const float ref_phase = 4.0f * fc / kC0;
     const float v = 1.0f - 1.0f / oversample;
 
-    // Precompute phase coefficients with PI multiplied in
-    const float phase_coef = (ref_phase - (data_fmod / kPI) * delta_r) * kPI;
-    const float phase_offset = -(data_fmod / kPI) * delta_r * d0 * kPI;
-    // Half-cycle units for the exactly-reduced sincospif in the dealias
-    // epilogue (matches the CPU kernel and polar_range_dealias).
-    const float dealias_coef = -ref_phase;
-    const float dealias_fmod = alias_fmod / kPI;
+    // Pulse-loop coefficient and per-pixel carrier (see make_bp_carrier).
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, alias_fmod, dealias);
+    const float phase_coef = bpc.loop_coef;
 
 	dim3 thread_per_block = {256, 1};
     constexpr int pixels_per_thread = 4;
@@ -2851,9 +2837,9 @@ at::Tensor backprojection_polar_2d_knab_cuda(
               <<<block_count, thread_per_block, 0, stream>>>( \
                       (T*)data_ptr, pos_ptr, att_ptr, (complex64_t*)img_ptr, \
                       sweep_samples, nsweeps, \
-                      phase_coef, phase_offset, delta_r, \
+                      phase_coef, bpc.car, bpc.idx, delta_r, \
                       r0, dr, theta0, dtheta, Nr, Ntheta, \
-                      d0, dealias, z0, dealias_coef, dealias_fmod, \
+                      d0, z0, \
                       g_ptr, g_az0, g_el0, g_daz, g_del, g_naz, g_nel, g_tex, \
                       dem_ptr, dem_r_scale, dem_theta_scale, dem_nr, dem_ntheta, \
                       order, v)
@@ -4045,7 +4031,7 @@ template<bool HasDem>
 __global__ void polar_range_dealias_kernel(
           const complex64_t* __restrict__ img,
           complex64_t* __restrict__ out,
-          float ref_phase,
+          CarrierCoef car,
           float r0,
           float dr,
           float theta0,
@@ -4059,8 +4045,7 @@ __global__ void polar_range_dealias_kernel(
           float dem_r_scale,
           float dem_theta_scale,
           int dem_nr,
-          int dem_ntheta,
-          float alias_fmod) {
+          int dem_ntheta) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int idbatch = blockIdx.y * blockDim.y + threadIdx.y;
     if (idx >= Nr * Ntheta) {
@@ -4099,11 +4084,12 @@ __global__ void polar_range_dealias_kernel(
     // equals the Cartesian distance to the origin for |theta| <= 1 and
     // continues the backprojection kernels' clamped-cosine convention past
     // |theta| = 1.
-    const float zz = oz - z;
-    const float d2 = r*r - 2.0f * (x * ox + y * oy) + ox*ox + oy*oy + zz*zz;
-    const float d = sqrtf(fmaxf(d2, 0.0f));
+    // The origin offset terms enter as the small correction e of the
+    // carrier distance, which is evaluated in extended precision.
+    float e = fmaf(-2.0f, fmaf(x, ox, y * oy), fmaf(ox, ox, oy * oy));
+    const float zz = carrier_height(oz, z, &e);
     float ref_sin, ref_cos;
-    sincospif(-ref_phase * d + alias_fmod * idr, &ref_sin, &ref_cos);
+    carrier_sincospi(car, r, zz, e, idr, &ref_sin, &ref_cos);
     const complex64_t ref = {ref_cos, ref_sin};
     out[(size_t)idbatch * Nr * Ntheta + idx] =
         img[(size_t)idbatch * Nr * Ntheta + idx] * ref;
@@ -4150,7 +4136,9 @@ at::Tensor polar_range_dealias_cuda(
         dem_theta_scale = (float)dem_ntheta / Ntheta;
     }
 
-    const float ref_phase = 4.0f * fc / kC0;
+    // exp(j*pi*(-ref*d + alias_fmod/pi*idr))
+    const CarrierCoef car = make_carrier_coef(
+            -4.0 * fc / 299792458.0, alias_fmod / 3.14159265358979323846, 0.0);
 
     dim3 thread_per_block = {256, 1};
     unsigned int block_x = (Nr * Ntheta + thread_per_block.x - 1) / thread_per_block.x;
@@ -4159,14 +4147,14 @@ at::Tensor polar_range_dealias_cuda(
 
     if (has_dem) {
         polar_range_dealias_kernel<true><<<block_count, thread_per_block, 0, stream>>>(
-            img_ptr, out_ptr, ref_phase, r0, dr, theta0, dtheta, Nr, Ntheta,
+            img_ptr, out_ptr, car, r0, dr, theta0, dtheta, Nr, Ntheta,
             ox, oy, oz, dem_ptr, dem_r_scale, dem_theta_scale, dem_nr,
-            dem_ntheta, alias_fmod / kPI);
+            dem_ntheta);
     } else {
         polar_range_dealias_kernel<false><<<block_count, thread_per_block, 0, stream>>>(
-            img_ptr, out_ptr, ref_phase, r0, dr, theta0, dtheta, Nr, Ntheta,
+            img_ptr, out_ptr, car, r0, dr, theta0, dtheta, Nr, Ntheta,
             ox, oy, oz, dem_ptr, dem_r_scale, dem_theta_scale, dem_nr,
-            dem_ntheta, alias_fmod / kPI);
+            dem_ntheta);
     }
     return out;
 }
