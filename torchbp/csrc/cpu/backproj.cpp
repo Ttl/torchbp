@@ -1928,7 +1928,9 @@ static void backprojection_cart_2d_row_cpu(
             hy_buf[q] = hy;
             ec_buf[q] = ec;
             r0sq_buf[q] = hx * hx + hy * hy + Pz * Pz;
-            r0d_buf[q] = sqrtf(r0sq_buf[q]);
+            // Kept away from zero so that d + R0 in the pulse loop needs no
+            // clamp of its own.
+            r0d_buf[q] = std::max(sqrtf(r0sq_buf[q]), 1e-30f);
             s0_buf[q] = range_index3(bpc.idx, hx, hy, Pz, ec);
         }
 
@@ -1944,17 +1946,17 @@ static void backprojection_cart_2d_row_cpu(
             const float qz = pos_z - Pz;
             const float ecol = qx * qx + qy * qy + qz * qz
                              - 2.0f * (qx * hx - qz * Pz);
+            const float m2qy = -2.0f * qy;
             const float* data_row = (const float*)(data_b + (size_t)i * sweep_samples);
 
             // Geometry + phase pass. idx = -1 marks pixels outside the data
             // range window.
 #pragma omp simd
             for (int q = 0; q < nchunk; q++) {
-                const float e = ecol - 2.0f * qy * hy_buf[q];
+                const float e = ecol + m2qy * hy_buf[q];
                 const float d2 = r0sq_buf[q] + e;
                 const float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
-                const float den = d + r0d_buf[q];
-                const float delta = e / (den > 1e-30f ? den : 1e-30f);
+                const float delta = e / (d + r0d_buf[q]);
 
                 const float sx = s0_buf[q] + delta_r * delta;
                 const int id0 = (int)sx;
@@ -3287,30 +3289,76 @@ static void gpga_backprojection_2d_sweep_cpu(
     // deinterleaves them with in-register shuffles.
     double v0_buf[CHUNK], v1_buf[CHUNK];
     float or_buf[GPGA_SWEEP_TILE][CHUNK], oi_buf[GPGA_SWEEP_TILE][CHUNK];
+    // Per-target quantities of the tile's reference point (see below).
+    float hx_buf[CHUNK], hy_buf[CHUNK], hz_buf[CHUNK];
+    float r0_buf[CHUNK], s0_buf[CHUNK], cc_buf[CHUNK], cn_buf[CHUNK];
+
+    // Phase split as in the backprojection kernels (see make_bp_carrier),
+    // with the first sweep position of the tile as the reference point P:
+    // the sample index and the carrier of the distance R0 from P to each
+    // target are evaluated in double once per tile, and every sweep of the
+    // tile works on d - R0 = e / (d + R0) in fp32, with e = d^2 - R0^2 from
+    // the platform offset q = pos - P. Within a tile q is small, so e (and
+    // with it d - R0) keeps full relative precision, where the phase of the
+    // fp32 distance itself is tens of mrad off at km range.
+    const float Px = pos[idsweep0 * 3 + 0];
+    const float Py = pos[idsweep0 * 3 + 1];
+    const float Pz = pos[idsweep0 * 3 + 2];
+    const double car_c = (double)bpc.car.c_hi + (double)bpc.car.c_lo;
+    const double car_off = (double)bpc.car.off;
+    const double idx_inv = (double)bpc.idx.inv_hi + (double)bpc.idx.inv_lo;
+    const double idx_d0 = (double)bpc.idx.d0_hi + (double)bpc.idx.d0_lo;
+    const float loop_hc = bpc.loop_coef_hc;
 
     for (int tb = 0; tb < Ntarget; tb += CHUNK) {
         const int nchunk = std::min(CHUNK, Ntarget - tb);
+        // Chunk views indexed by q alone (a tb + q index is not provably
+        // contiguous under -fwrapv and would keep the passes scalar).
+        const float* txc = tx + tb;
+        const float* tyc = ty + tb;
+        const float* tzc = tz + tb;
+
+#pragma omp simd
+        for (int q = 0; q < nchunk; q++) {
+            const double dx = (double)txc[q] - (double)Px;
+            const double dy = (double)tyc[q] - (double)Py;
+            const double dz = (double)tzc[q] - (double)Pz;
+            const double R0 = std::sqrt(dx * dx + dy * dy + dz * dz);
+            double v = car_c * R0 + car_off;
+            v -= 2.0 * std::rint(0.5 * v);
+            float car_sin, car_cos;
+            sincospi((float)v, &car_sin, &car_cos);
+            hx_buf[q] = (float)dx;
+            hy_buf[q] = (float)dy;
+            hz_buf[q] = (float)dz;
+            r0_buf[q] = (float)R0;
+            s0_buf[q] = (float)((R0 + idx_d0) * idx_inv);
+            cc_buf[q] = car_cos;
+            cn_buf[q] = car_sin;
+        }
 
         for (int s = 0; s < nsweep_tile; s++) {
             const int idsweep = idsweep0 + s;
             const float pos_x = pos[idsweep * 3 + 0];
             const float pos_y = pos[idsweep * 3 + 1];
             const float pos_z = pos[idsweep * 3 + 2];
+            const float qx = pos_x - Px;
+            const float qy = pos_y - Py;
+            const float qz = pos_z - Pz;
+            const float qq = qx * qx + qy * qy + qz * qz;
             const float* data_row = (const float*)(data + (size_t)idsweep * sweep_samples);
 
 #pragma omp simd
             for (int q = 0; q < nchunk; q++) {
-                // Difference vector with the rounding of its components:
-                // the sample index and the phase of the distance are
-                // evaluated in extended precision (range_index3,
-                // carrier_sincospi3).
-                float lx, ly, lz;
-                const float px = diff_split(tx[tb + q], pos_x, &lx);
-                const float py = diff_split(ty[tb + q], pos_y, &ly);
-                const float pz = diff_split(tz[tb + q], pos_z, &lz);
-                const float ec = 2.0f * (px * lx + py * ly + pz * lz);
+                const float e = qq - 2.0f * (qx * hx_buf[q] + qy * hy_buf[q]
+                                             + qz * hz_buf[q]);
+                const float R0 = r0_buf[q];
+                const float d2 = R0 * R0 + e;
+                const float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
+                const float den = d + R0;
+                const float delta = e / (den > 1e-30f ? den : 1e-30f);
 
-                const float sx = range_index3(bpc.idx, px, py, pz, ec);
+                const float sx = s0_buf[q] + delta_r * delta;
                 const int id0 = (int)sx;
                 // Float-domain check: (int)sx truncates toward zero, so
                 // sx in (-1, 0) would pass an id0 >= 0 check and
@@ -3323,9 +3371,10 @@ static void gpga_backprojection_2d_sweep_cpu(
                 frac_buf[q] = sx - id0;
 
                 float ref_sin, ref_cos;
-                carrier_sincospi3(bpc.car, px, py, pz, ec, 0.0f, &ref_sin, &ref_cos);
-                cs_buf[q] = ref_cos;
-                sn_buf[q] = ref_sin;
+                sincospi(loop_hc * delta, &ref_sin, &ref_cos);
+                // Carrier of the reference distance.
+                cs_buf[q] = ref_cos * cc_buf[q] - ref_sin * cn_buf[q];
+                sn_buf[q] = ref_sin * cc_buf[q] + ref_cos * cn_buf[q];
             }
 
             // Copy pass: only the data-dependent sample load stays scalar.
