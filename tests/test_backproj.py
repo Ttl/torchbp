@@ -1895,3 +1895,146 @@ class TestBackprojectionPolarPhasePrecisionLongRange(
     height = 8000.0
     d0 = -100300.123
     data_slope = 0.8
+
+
+class TestPointKernelPhasePrecision(TestCase):
+    """Cartesian backprojection, its gradient, the polar gradient and the
+    gpga kernel against fp64 evaluations of the same sums. These kernels
+    work on the difference to a reference distance (or evaluate the distance
+    in extended precision), so they must match to well below 1 mrad where
+    the phase of the fp32 distance is tens of mrad (km range) to radians
+    (100 km, or a grid far from the platform) off."""
+
+    fc = 6e9
+    r_res = 0.4
+    data_fmod = -1.1
+
+    def _scene(self, device, offset, length):
+        g = torch.Generator().manual_seed(0)
+        nsweeps, nsamples = 96, 4096
+        i = torch.arange(nsamples, dtype=torch.float64)[None, :]
+        ph = 2 * math.pi * torch.rand(nsweeps, 1, generator=g, dtype=torch.float64)
+        data = ((1 + 0.3 * torch.cos(0.01 * i))
+                * torch.exp(1j * (0.8 * i + ph))).to(torch.complex64)
+        pos = torch.zeros(nsweeps, 3)
+        pos[:, 0] = offset[0] + 0.05 * torch.randn(nsweeps, generator=g)
+        pos[:, 1] = offset[1] + torch.linspace(-length / 2, length / 2, nsweeps)
+        pos[:, 2] = offset[2] + 0.05 * torch.randn(nsweeps, generator=g)
+        return data.to(device), pos.to(device)
+
+    def _reference(self, data, pos, points, d0):
+        """fp64 samples * phase for every (point, sweep). Differentiable."""
+        d = torch.sqrt(((points[:, None, :] - pos[None]) ** 2).sum(-1))
+        sx = (d + d0) / self.r_res
+        i0 = sx.detach().floor().long()
+        fr = sx - i0
+        n = torch.arange(data.shape[0], device=data.device)[None].expand_as(i0)
+        s = data[n, i0] * (1 - fr) + data[n, i0 + 1] * fr
+        k = 4 * math.pi * self.fc / C0
+        return s * torch.exp(1j * (k * d - self.data_fmod * sx))
+
+    def _phase_rms_mrad(self, a, ref):
+        a = a.to(torch.complex128)
+        m = ref.abs() > ref.abs().median()
+        return 1e3 * torch.angle(a * ref.conj())[m].pow(2).mean().sqrt().item()
+
+    # (grid x0, platform offset, d0, aperture length): platform at the
+    # origin, grid at the origin with the platform 10 km away, and 100 km.
+    cart_cases = (
+        (1200.0, (0.0, 0.0, 150.0), 0.3, 6.0),
+        (-8.0, (-10000.0, 300.0, 3000.0), -10300.123, 30.0),
+        (100000.0, (0.0, 0.0, 8000.0), -100200.123, 30.0),
+    )
+
+    def _run_cart(self, device):
+        n = 32
+        for x0, offset, d0, length in self.cart_cases:
+            data, pos = self._scene(device, offset, length)
+            # Grid coordinates exactly representable in fp32.
+            grid = {"x": (x0, x0 + 16.0), "y": (-8.0, 8.0), "nx": n, "ny": n}
+            xs = x0 + 0.5 * torch.arange(n, dtype=torch.float64, device=device)
+            ys = -8.0 + 0.5 * torch.arange(n, dtype=torch.float64, device=device)
+            points = torch.stack([xs[:, None].expand(n, n), ys[None].expand(n, n),
+                                  torch.zeros(n, n, dtype=torch.float64, device=device)],
+                                 -1).reshape(-1, 3)
+            w = torch.randn(n, n, dtype=torch.complex64, device=device)
+
+            dg = data.clone().requires_grad_(True)
+            pg = pos.clone().requires_grad_(True)
+            img = torchbp.ops.backprojection_cart_2d(
+                dg, grid, self.fc, self.r_res, pg, d0=d0, data_fmod=self.data_fmod)[0]
+            (img * w.conj()).real.sum().backward()
+
+            d64 = data.to(torch.complex128).requires_grad_(True)
+            p64 = pos.double().requires_grad_(True)
+            ref = self._reference(d64, p64, points, d0).sum(1).reshape(n, n)
+            (ref * w.conj().to(torch.complex128)).real.sum().backward()
+
+            self.assertLess(self._phase_rms_mrad(img.detach(), ref.detach()), 0.5)
+            self.assertLess(((dg.grad - d64.grad).abs().max() / d64.grad.abs().max()).item(), 2e-3)
+            self.assertLess(((pg.grad - p64.grad).abs().max() / p64.grad.abs().max()).item(), 2e-3)
+
+    def _run_polar_grad(self, device):
+        nr, ntheta = 24, 16
+        for r0, height, d0, th in ((1200.0, 150.0, 0.3, 0.3),
+                                   (100000.0, 8000.0, -100300.123, 0.002)):
+            data, pos = self._scene(device, (0.0, 0.0, height), 6.0)
+            grid = {"r": (r0, r0 + 300.0), "theta": (-th, th), "nr": nr, "ntheta": ntheta}
+            f32 = torch.float32
+            r = (torch.tensor(r0, dtype=f32) + torch.arange(nr, dtype=f32)
+                 * torch.tensor(300.0 / nr, dtype=f32)).double().to(device)[:, None]
+            t = (torch.tensor(-th, dtype=f32) + torch.arange(ntheta, dtype=f32)
+                 * torch.tensor(2 * th / ntheta, dtype=f32)).double().to(device)[None, :]
+            points = torch.stack([r * torch.sqrt(1 - t * t), (r * t).expand(nr, ntheta),
+                                  torch.zeros(nr, ntheta, dtype=torch.float64, device=device)],
+                                 -1).reshape(-1, 3)
+            w = torch.randn(nr, ntheta, dtype=torch.complex64, device=device)
+
+            dg = data.clone().requires_grad_(True)
+            pg = pos.clone().requires_grad_(True)
+            img = torchbp.ops.backprojection_polar_2d(
+                dg, grid, self.fc, self.r_res, pg, d0=d0, data_fmod=self.data_fmod)[0]
+            (img * w.conj()).real.sum().backward()
+
+            d64 = data.to(torch.complex128).requires_grad_(True)
+            p64 = pos.double().requires_grad_(True)
+            ref = self._reference(d64, p64, points, d0).sum(1).reshape(nr, ntheta)
+            (ref * w.conj().to(torch.complex128)).real.sum().backward()
+
+            self.assertLess(((dg.grad - d64.grad).abs().max() / d64.grad.abs().max()).item(), 2e-3)
+            self.assertLess(((pg.grad - p64.grad).abs().max() / p64.grad.abs().max()).item(), 5e-3)
+
+    def _run_gpga(self, device):
+        for offset, d0, center in (((0.0, 0.0, 150.0), 0.3, (1300.0, 50.0, 3.0)),
+                                   ((0.0, 0.0, 8000.0), -100200.123, (100100.0, 300.0, 20.0))):
+            data, pos = self._scene(device, offset, 30.0)
+            g = torch.Generator().manual_seed(1)
+            targets = (torch.tensor(center) + torch.tensor([60.0, 60.0, 5.0])
+                       * torch.rand(50, 3, generator=g)).to(device)
+            out = torchbp.ops.gpga_backprojection_2d_core(
+                targets, data, pos, self.fc, self.r_res, d0=d0,
+                data_fmod=self.data_fmod)
+            ref = self._reference(data.to(torch.complex128), pos.double(),
+                                  targets.double(), d0)
+            self.assertLess(self._phase_rms_mrad(out, ref), 0.5)
+
+    def test_cart_cpu(self):
+        self._run_cart("cpu")
+
+    @requires_cuda
+    def test_cart_cuda(self):
+        self._run_cart("cuda")
+
+    def test_polar_grad_cpu(self):
+        self._run_polar_grad("cpu")
+
+    @requires_cuda
+    def test_polar_grad_cuda(self):
+        self._run_polar_grad("cuda")
+
+    def test_gpga_cpu(self):
+        self._run_gpga("cpu")
+
+    @requires_cuda
+    def test_gpga_cuda(self):
+        self._run_gpga("cuda")

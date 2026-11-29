@@ -453,7 +453,7 @@ static void polar_to_cart_kernel_linear_cpu(const T *img, T
         float ref_phase, float r0,
         float dr, float theta0, float dtheta, int Nr, int Ntheta, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float alias_fmod,
-        int id1, int idbatch) {
+        const GridCarrier &gc, int id1, int idbatch) {
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
 
@@ -486,7 +486,7 @@ static void polar_to_cart_kernel_linear_cpu(const T *img, T
         T v = interp2d<T>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         if constexpr (std::is_same_v<T, complex64_t>) {
             float ref_sin, ref_cos;
-            sincospi(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+            grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             out[idbatch * Nx * Ny + idx*Ny + idy] = v * ref;
         } else {
@@ -530,6 +530,7 @@ at::Tensor polar_to_cart_linear_cpu(
 	const float* origin_ptr = origin_contig.data_ptr<float>();
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
 
     // Torch sets the OpenMP team size for this thread to 1 to avoid nested
     // parallelism inside its own intra-op pool, so a bare "omp parallel for"
@@ -553,7 +554,7 @@ at::Tensor polar_to_cart_linear_cpu(
                               rotation, rs, rc, ref_phase,
                               r0, dr, theta0, dtheta, Nr, Ntheta,
                               x0, dx, y0, dy, Nx, Ny,
-                              alias_fmod/kPI, id1, idbatch);
+                              alias_fmod/kPI, gc, id1, idbatch);
             }
         }
     } else {
@@ -567,7 +568,7 @@ at::Tensor polar_to_cart_linear_cpu(
                               rotation, rs, rc, ref_phase,
                               r0, dr, theta0, dtheta, Nr, Ntheta,
                               x0, dx, y0, dy, Nx, Ny,
-                              alias_fmod/kPI, id1, idbatch);
+                              alias_fmod/kPI, gc, id1, idbatch);
             }
         }
     }
@@ -582,7 +583,7 @@ static void polar_to_cart_kernel_linear_grad_cpu(const complex64_t *img,
         float dr, float theta0, float dtheta, int Nr, int Ntheta, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float alias_fmod,
         const complex64_t *grad, complex64_t *img_grad, float *origin_grad,
-        int id1, int idbatch) {
+        const GridCarrier &gc, int id1, int idbatch) {
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
 
@@ -615,7 +616,7 @@ static void polar_to_cart_kernel_linear_grad_cpu(const complex64_t *img,
     if (cosa >= 0 && dri >= 0.0f && dri_int < Nr-1 && dti >= 0.0f && dti_int < Ntheta-1) {
         complex64_t v = interp2d<complex64_t>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         float ref_sin, ref_cos;
-        sincospi<float>(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+        grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
         complex64_t ref = {ref_cos, ref_sin};
 
         if (origin_grad != nullptr) {
@@ -732,6 +733,7 @@ std::vector<at::Tensor> polar_to_cart_linear_grad_cpu(
     }
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
     const float rs = sinf(rotation);
     const float rc = cosf(rotation);
 
@@ -764,7 +766,7 @@ std::vector<at::Tensor> polar_to_cart_linear_grad_cpu(
                           (const complex64_t*)grad_ptr,
                           (complex64_t*)img_grad_ptr,
                           origin_grad_ptr,
-                          id1,
+                          gc, id1,
                           idbatch);
         }
     }
@@ -785,7 +787,7 @@ static void cart_to_polar_kernel_linear_cpu(const T *img, T *out,
         const float *origin, float rs, float rc, float ref_phase, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
         float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod,
-        int id1, int idbatch) {
+        const GridCarrier &gc, int id1, int idbatch) {
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
 
@@ -827,7 +829,7 @@ static void cart_to_polar_kernel_linear_cpu(const T *img, T *out,
                     const float dk = sqrtf(xk2 + (yk-orig1)*(yk-orig1));
                     const float dzk = sqrtf(dk*dk + orig2*orig2);
                     float ref_sin, ref_cos;
-                    sincospi<float>(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                    grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                     const complex64_t ref = {ref_cos, ref_sin};
                     v += wx[a] * wy[b] * ref * img[idbatch * Nx * Ny + (xi_int+a)*Ny + yi_int+b];
                 }
@@ -875,6 +877,7 @@ at::Tensor cart_to_polar_linear_cpu(
 	const float* origin_ptr = origin_contig.data_ptr<float>();
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
 
     // See polar_interp_linear_cpu for why the thread count is set explicitly.
     omp_set_num_threads(omp_get_num_procs());
@@ -894,7 +897,7 @@ at::Tensor cart_to_polar_linear_cpu(
                               img_ptr, out_ptr, origin_ptr, rs, rc, ref_phase,
                               x0, dx, y0, dy, Nx, Ny,
                               r0, dr, theta0, dtheta, Nr, Ntheta,
-                              alias_fmod/kPI, id1, idbatch);
+                              alias_fmod/kPI, gc, id1, idbatch);
             }
         }
     } else {
@@ -907,7 +910,7 @@ at::Tensor cart_to_polar_linear_cpu(
                               img_ptr, out_ptr, origin_ptr, rs, rc, ref_phase,
                               x0, dx, y0, dy, Nx, Ny,
                               r0, dr, theta0, dtheta, Nr, Ntheta,
-                              alias_fmod/kPI, id1, idbatch);
+                              alias_fmod/kPI, gc, id1, idbatch);
             }
         }
     }
@@ -921,7 +924,7 @@ static void cart_to_polar_kernel_linear_grad_cpu(const complex64_t *img,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
         float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod,
         const complex64_t *grad, complex64_t *img_grad, float *origin_grad,
-        int id1, int idbatch) {
+        const GridCarrier &gc, int id1, int idbatch) {
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
 
@@ -965,7 +968,7 @@ static void cart_to_polar_kernel_linear_grad_cpu(const complex64_t *img,
                 const float dk = sqrtf((xk-orig0)*(xk-orig0) + (yk-orig1)*(yk-orig1));
                 const float dzk = sqrtf(dk*dk + orig2*orig2);
                 float ref_sin, ref_cos;
-                sincospi<float>(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                 const complex64_t ref = {ref_cos, ref_sin};
                 const complex64_t vk = ref * img[idbatch * Nx * Ny + (xi_int+a)*Ny + yi_int+b];
 
@@ -1058,6 +1061,7 @@ std::vector<at::Tensor> cart_to_polar_linear_grad_cpu(
     }
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
     const float rs = sinf(rotation);
     const float rc = cosf(rotation);
 
@@ -1089,7 +1093,7 @@ std::vector<at::Tensor> cart_to_polar_linear_grad_cpu(
                           (const complex64_t*)grad_ptr,
                           (complex64_t*)img_grad_ptr,
                           origin_grad_ptr,
-                          id1,
+                          gc, id1,
                           idbatch);
         }
     }
@@ -2313,7 +2317,7 @@ static void polar_to_cart_kernel_lanczos_cpu(const T *img, T
         float ref_phase, float r0,
         float dr, float theta0, float dtheta, int Nr, int Ntheta, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float alias_fmod, int order,
-        int id1, int idbatch) {
+        const GridCarrier &gc, int id1, int idbatch) {
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
 
@@ -2341,7 +2345,7 @@ static void polar_to_cart_kernel_lanczos_cpu(const T *img, T
                 &img[idbatch * Nr * Ntheta], Nr, Ntheta, dri, dti, order);
         if constexpr (std::is_same_v<T, complex64_t>) {
             float ref_sin, ref_cos;
-            sincospi<float>(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+            grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             out[idbatch * Nx * Ny + idx*Ny + idy] = v * ref;
         } else {
@@ -2386,6 +2390,7 @@ at::Tensor polar_to_cart_lanczos_cpu(
     const float* origin_ptr = origin_contig.data_ptr<float>();
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
 
     omp_set_num_threads(omp_get_num_procs());
 
@@ -2403,7 +2408,7 @@ at::Tensor polar_to_cart_lanczos_cpu(
                 polar_to_cart_kernel_lanczos_cpu<complex64_t>(
                         img_ptr, out_ptr, origin_ptr, rotation, rs, rc, ref_phase,
                         r0, dr, theta0, dtheta, Nr, Ntheta,
-                        x0, dx, y0, dy, Nx, Ny, alias_fmod/kPI, order, id1, idbatch);
+                        x0, dx, y0, dy, Nx, Ny, alias_fmod/kPI, order, gc, id1, idbatch);
             }
         }
     } else {
@@ -2415,7 +2420,7 @@ at::Tensor polar_to_cart_lanczos_cpu(
                 polar_to_cart_kernel_lanczos_cpu<float>(
                         img_ptr, out_ptr, origin_ptr, rotation, rs, rc, ref_phase,
                         r0, dr, theta0, dtheta, Nr, Ntheta,
-                        x0, dx, y0, dy, Nx, Ny, alias_fmod/kPI, order, id1, idbatch);
+                        x0, dx, y0, dy, Nx, Ny, alias_fmod/kPI, order, gc, id1, idbatch);
             }
         }
     }
@@ -2431,7 +2436,7 @@ static void cart_to_polar_kernel_lanczos_cpu(const T *img, T *out,
         const float *origin, float rs, float rc, float ref_phase, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
         float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod,
-        int order, int id1, int idbatch) {
+        int order, const GridCarrier &gc, int id1, int idbatch) {
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
 
@@ -2475,7 +2480,7 @@ static void cart_to_polar_kernel_lanczos_cpu(const T *img, T *out,
                     const float dk = sqrtf(xk2 + (yk-orig1)*(yk-orig1));
                     const float dzk = sqrtf(dk*dk + orig2*orig2);
                     float ref_sin, ref_cos;
-                    sincospi<float>(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                    grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                     const complex64_t ref = {ref_cos, ref_sin};
                     row_sum += wy[j] * ref * row[j];
                 }
@@ -2526,6 +2531,7 @@ at::Tensor cart_to_polar_lanczos_cpu(
     const float* origin_ptr = origin_contig.data_ptr<float>();
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
 
     omp_set_num_threads(omp_get_num_procs());
 
@@ -2544,7 +2550,7 @@ at::Tensor cart_to_polar_lanczos_cpu(
                         img_ptr, out_ptr, origin_ptr, rs, rc, ref_phase,
                         x0, dx, y0, dy, Nx, Ny,
                         r0, dr, theta0, dtheta, Nr, Ntheta,
-                        alias_fmod/kPI, order, id1, idbatch);
+                        alias_fmod/kPI, order, gc, id1, idbatch);
             }
         }
     } else {
@@ -2557,7 +2563,7 @@ at::Tensor cart_to_polar_lanczos_cpu(
                         img_ptr, out_ptr, origin_ptr, rs, rc, ref_phase,
                         x0, dx, y0, dy, Nx, Ny,
                         r0, dr, theta0, dtheta, Nr, Ntheta,
-                        alias_fmod/kPI, order, id1, idbatch);
+                        alias_fmod/kPI, order, gc, id1, idbatch);
             }
         }
     }

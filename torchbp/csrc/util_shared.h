@@ -275,6 +275,155 @@ TBP_HOST_DEVICE static inline float range_index_base(const RangeIndexCoef &k,
 #endif
 }
 
+// hi + lo = a - b with hi = fl(a - b) returned: the rounding of a coordinate
+// difference at km magnitudes is ~1e-4 m, mrads of carrier at C band.
+TBP_HOST_DEVICE static inline float diff_split(float a, float b, float *lo) {
+#if defined(__CUDA_ARCH__)
+    const float s = __fadd_rn(a, -b);
+    const float bb = __fadd_rn(s, -a);
+    *lo = __fadd_rn(__fadd_rn(a, -__fadd_rn(s, -bb)), __fadd_rn(-b, -bb));
+    return s;
+#else
+    const float s = a - b;
+    *lo = (float)(((double)a - (double)b) - (double)s);
+    return s;
+#endif
+}
+
+#if defined(__CUDA_ARCH__)
+// h + he = sqrt(a^2 + b^2 + c^2 + e) in double-float.
+TBP_HOST_DEVICE static inline void carrier_dist3_df(float a, float b, float c,
+        float e, float *h_out, float *he_out) {
+    const float p = __fmul_rn(a, a);
+    const float pe = __fmaf_rn(a, a, -p);
+    const float q = __fmul_rn(b, b);
+    const float qe = __fmaf_rn(b, b, -q);
+    const float u = __fmul_rn(c, c);
+    const float ue = __fmaf_rn(c, c, -u);
+    const float s = __fadd_rn(p, q);
+    float bb = __fadd_rn(s, -p);
+    const float se = __fadd_rn(__fadd_rn(p, -__fadd_rn(s, -bb)), __fadd_rn(q, -bb));
+    const float t = __fadd_rn(s, u);
+    bb = __fadd_rn(t, -s);
+    const float te = __fadd_rn(__fadd_rn(s, -__fadd_rn(t, -bb)), __fadd_rn(u, -bb));
+    const float w = __fadd_rn(t, e);
+    bb = __fadd_rn(w, -t);
+    const float we = __fadd_rn(__fadd_rn(t, -__fadd_rn(w, -bb)), __fadd_rn(e, -bb));
+    const float lo = __fadd_rn(__fadd_rn(__fadd_rn(se, te), we),
+            __fadd_rn(__fadd_rn(pe, qe), ue));
+    float h = 0.0f, he = 0.0f;
+    if (w > 0.0f) {
+        h = sqrtf(w);
+        he = __fdiv_rn(__fadd_rn(__fmaf_rn(-h, h, w), lo), __fadd_rn(h, h));
+    }
+    *h_out = h;
+    *he_out = he;
+}
+#endif
+
+// Carrier pi*(c*sqrt(a^2 + b^2 + c3^2 + e) + f*n + off) reduced to [-1, 1]
+// half-cycles: the three-component form of carrier_sincospi for a distance
+// between two arbitrary points. (a, b, c3) is the fp32 difference vector
+// and e = 2*sum(hi*lo) carries the rounding of its components (diff_split).
+// n may be fractional. Reduced phases of several carriers can be added
+// before the sin/cos.
+TBP_HOST_DEVICE static inline float carrier_phase3(const CarrierCoef &k,
+        float a, float b, float c3, float e, float n) {
+#if defined(__CUDA_ARCH__)
+    float h, he;
+    carrier_dist3_df(a, b, c3, e, &h, &he);
+    float t = __fmul_rn(k.c_hi, h);
+    const float te = __fadd_rn(__fmaf_rn(k.c_hi, h, -t),
+            __fmaf_rn(k.c_hi, he, __fmul_rn(k.c_lo, h)));
+    float u = __fmul_rn(k.f_hi, n);
+    const float ue = __fmaf_rn(k.f_hi, n, -u) + k.f_lo * n;
+    t = __fmaf_rn(-2.0f, rintf(0.5f * t), t);
+    u = __fmaf_rn(-2.0f, rintf(0.5f * u), u);
+    float v = __fadd_rn(__fadd_rn(t, u), __fadd_rn(__fadd_rn(te, ue), k.off));
+    return __fmaf_rn(-2.0f, rintf(0.5f * v), v);
+#else
+    const double s = (double)a * a + (double)b * b + (double)c3 * c3 + (double)e;
+    const double R = std::sqrt(s > 0.0 ? s : 0.0);
+    double v = ((double)k.c_hi + (double)k.c_lo) * R
+        + ((double)k.f_hi + (double)k.f_lo) * (double)n + (double)k.off;
+    v -= 2.0 * std::rint(0.5 * v);
+    return (float)v;
+#endif
+}
+
+TBP_HOST_DEVICE static inline void carrier_sincospi3(const CarrierCoef &k,
+        float a, float b, float c3, float e, float n, float *sn, float *cs) {
+    const float v = carrier_phase3(k, a, b, c3, e, n);
+#if defined(__CUDA_ARCH__)
+    sincospif(v, sn, cs);
+#else
+    sincospi<float>(v, sn, cs);
+#endif
+}
+
+// Three-component form of range_index_base:
+// (sqrt(a^2 + b^2 + c3^2 + e) + d0) / r_res.
+TBP_HOST_DEVICE static inline float range_index3(const RangeIndexCoef &k,
+        float a, float b, float c3, float e) {
+#if defined(__CUDA_ARCH__)
+    float h, he;
+    carrier_dist3_df(a, b, c3, e, &h, &he);
+    const float s = __fadd_rn(h, k.d0_hi);
+    const float bb = __fadd_rn(s, -h);
+    const float ae = __fadd_rn(
+            __fadd_rn(__fadd_rn(h, -__fadd_rn(s, -bb)), __fadd_rn(k.d0_hi, -bb)),
+            __fadd_rn(he, k.d0_lo));
+    const float p = __fmul_rn(s, k.inv_hi);
+    const float pe = __fadd_rn(__fmaf_rn(s, k.inv_hi, -p),
+            __fmaf_rn(ae, k.inv_hi, __fmul_rn(s, k.inv_lo)));
+    return __fadd_rn(p, pe);
+#else
+    const double s = (double)a * a + (double)b * b + (double)c3 * c3 + (double)e;
+    const double R = std::sqrt(s > 0.0 ? s : 0.0);
+    return (float)((R + (double)k.d0_hi + (double)k.d0_lo)
+            * ((double)k.inv_hi + (double)k.inv_lo));
+#endif
+}
+
+// Carrier of the polar <-> Cartesian image conversions:
+// sign * pi * (ref*sqrt(h^2 + oz^2) - af*(h - r0)/dr), h the horizontal
+// distance from the polar origin (ox, oy) to the point (x, y), oz the origin
+// height and af the range alias modulation in half-cycles per polar bin.
+// Both terms are evaluated in extended precision from the coordinate
+// differences with their rounding.
+struct GridCarrier {
+    CarrierCoef r;  // on the 3D distance
+    CarrierCoef a;  // on the horizontal distance (alias_fmod term)
+};
+
+static inline GridCarrier make_grid_carrier(double fc, double alias_fmod,
+        double r0, double dr, double sign) {
+    const double pi = 3.14159265358979323846;
+    const double ref = 4.0 * fc / 299792458.0;
+    const double af = alias_fmod / pi;
+    GridCarrier g;
+    g.r = make_carrier_coef(sign * ref, 0.0, 0.0);
+    g.a = make_carrier_coef(-sign * af / dr, 0.0, sign * af * r0 / dr);
+    return g;
+}
+
+TBP_HOST_DEVICE static inline void grid_carrier_sincospi(const GridCarrier &g,
+        float x, float ox, float y, float oy, float oz, float *sn, float *cs) {
+    float lx, ly;
+    const float hx = diff_split(x, ox, &lx);
+    const float hy = diff_split(y, oy, &ly);
+    const float ec = 2.0f * (hx * lx + hy * ly);
+    float v = carrier_phase3(g.r, hx, hy, oz, ec, 0.0f);
+    if (g.a.c_hi != 0.0f) {
+        v += carrier_phase3(g.a, hx, hy, 0.0f, ec, 0.0f);
+    }
+#if defined(__CUDA_ARCH__)
+    sincospif(v, sn, cs);
+#else
+    sincospi<float>(v, sn, cs);
+#endif
+}
+
 // Carrier split of the polar backprojection kernels. The per-pulse phase
 // pi*ref*d - data_fmod*delta_r*(d + d0) is evaluated as
 //   loop_coef * (d - R0)                       inside the pulse loop (fp32)

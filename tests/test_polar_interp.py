@@ -1173,3 +1173,112 @@ class TestCarrierPhasePrecision(TestCase):
     @requires_cuda
     def test_cuda(self):
         self._run("cuda")
+
+
+class TestGridCarrierPhasePrecision(TestCase):
+    """Range carriers applied per pixel by the grid conversions and by the
+    merge output (alias=True): the phase of a km-scale distance, which in
+    fp32 is tens of mrad off (radians at 100 km). They are evaluated in
+    extended precision and must match fp64."""
+
+    fc = 6e9
+    c0 = 299792458.0
+
+    def _phase_rms_mrad(self, a, ref):
+        a = a.reshape(ref.shape).to(torch.complex128)
+        m = ref.abs() > 0.5 * ref.abs().median()
+        return 1e3 * torch.angle(a * ref.conj())[m].pow(2).mean().sqrt().item()
+
+    def _run_polar_to_cart(self, device):
+        k = 4 * math.pi * self.fc / self.c0
+        af = -2.3
+        for R, oz in ((1200.0, 150.75), (100000.0, 8000.75)):
+            gp = {"r": (R, R + 256.0), "theta": (-0.25, 0.25), "nr": 512, "ntheta": 512}
+            gc = {"x": (R + 100.0, R + 116.0), "y": (-8.0, 8.0), "nx": 64, "ny": 64}
+            origin = torch.tensor([-3.7, 12.3, oz], device=device)
+            o = origin.double()
+            x = (gc["x"][0] + 0.25 * torch.arange(64, dtype=torch.float64, device=device))[:, None]
+            y = (gc["y"][0] + 0.25 * torch.arange(64, dtype=torch.float64, device=device))[None, :]
+            d = torch.sqrt((x - o[0]) ** 2 + (y - o[1]) ** 2)
+            dz = torch.sqrt(d * d + o[2] ** 2)
+            ref = torch.exp(1j * (k * dz - af * (d - gp["r"][0]) / 0.5))
+            # A constant image interpolates to itself: the output is the carrier.
+            ones = torch.ones(512, 512, dtype=torch.complex64, device=device)
+            for method in ("linear", ("lanczos", 6)):
+                out = torchbp.ops.polar_to_cart(
+                    ones, origin, gp, gc, self.fc, alias_fmod=af, method=method)
+                self.assertLess(self._phase_rms_mrad(out, ref), 0.05)
+
+    def _run_cart_to_polar(self, device):
+        k = 4 * math.pi * self.fc / self.c0
+        af = -2.3
+        R = 1200.0
+        gc = {"x": (R + 90.0, R + 154.0), "y": (-32.0, 32.0), "nx": 256, "ny": 256}
+        gp = {"r": (R + 110.0, R + 126.0), "theta": (-0.0078125, 0.0078125),
+              "nr": 32, "ntheta": 32}
+        origin = torch.tensor([-3.7, 12.3, 150.75], device=device)
+        o = origin.double()
+        ones = torch.ones(256, 256, dtype=torch.complex64, device=device)
+        out = torchbp.ops.cart_to_polar(ones, origin, gc, gp, self.fc,
+                                        alias_fmod=af, method="linear")
+        # fp64 evaluation of the same demodulate-then-interpolate 4 tap sum.
+        r = (gp["r"][0] + 0.5 * torch.arange(32, dtype=torch.float64, device=device))[:, None]
+        t = (gp["theta"][0] + (2 * 0.0078125 / 32)
+             * torch.arange(32, dtype=torch.float64, device=device))[None, :]
+        xi = (o[0] + r * torch.sqrt(1 - t * t) - gc["x"][0]) / 0.25
+        yi = (o[1] + r * t - gc["y"][0]) / 0.25
+        xi0, yi0 = xi.floor(), yi.floor()
+        ref = torch.zeros(32, 32, dtype=torch.complex128, device=device)
+        for a in (0, 1):
+            for b in (0, 1):
+                xk = gc["x"][0] + 0.25 * (xi0 + a)
+                yk = gc["y"][0] + 0.25 * (yi0 + b)
+                dk = torch.sqrt((xk - o[0]) ** 2 + (yk - o[1]) ** 2)
+                dzk = torch.sqrt(dk * dk + o[2] ** 2)
+                w = ((xi - xi0) if a else 1 - (xi - xi0)) * ((yi - yi0) if b else 1 - (yi - yi0))
+                ref += w * torch.exp(-1j * (k * dzk - af * (dk - gp["r"][0]) / 0.5))
+        self.assertLess(self._phase_rms_mrad(out, ref), 0.5)
+
+    def _run_merge_output_carrier(self, device):
+        k = 4 * math.pi * self.fc / self.c0
+        z0 = 150.75
+        g = torch.Generator().manual_seed(0)
+        grid = {"r": (1200.0, 1264.0), "theta": (-0.25, 0.25), "nr": 64, "ntheta": 64}
+        imgs = [torch.randn(64, 64, dtype=torch.complex64, generator=g).to(device)
+                for _ in range(2)]
+        do0 = torch.tensor([0.0, -2.0, 0.0], device=device)
+        do1 = torch.tensor([0.0, 2.0, 0.0], device=device)
+        r = (grid["r"][0] + torch.arange(64, dtype=torch.float64, device=device))[:, None]
+        carrier = torch.exp(1j * k * torch.sqrt(r * r + z0 * z0)).expand(64, 64)
+        for merge in (torchbp.ops.ffbp_merge2_lanczos, torchbp.ops.ffbp_merge2_knab,
+                      torchbp.ops.ffbp_merge2_poly):
+            kw = dict(grid_polar_new=grid, z0=z0, alias_fmod=0.4)
+            plain = merge(imgs[0], imgs[1], do0, do1, [grid, grid], self.fc,
+                          alias=False, output_alias=True, **kw)
+            aliased = merge(imgs[0], imgs[1], do0, do1, [grid, grid], self.fc,
+                            alias=True, output_alias=True, **kw)
+            ratio = (aliased.to(torch.complex128) * plain.to(torch.complex128).conj())
+            m = plain.abs() > 0.5 * plain.abs().median()
+            err = torch.angle(ratio * carrier.conj())[m.reshape(64, 64)]
+            self.assertLess(1e3 * err.pow(2).mean().sqrt().item(), 0.05)
+
+    def test_polar_to_cart_cpu(self):
+        self._run_polar_to_cart("cpu")
+
+    @requires_cuda
+    def test_polar_to_cart_cuda(self):
+        self._run_polar_to_cart("cuda")
+
+    def test_cart_to_polar_cpu(self):
+        self._run_cart_to_polar("cpu")
+
+    @requires_cuda
+    def test_cart_to_polar_cuda(self):
+        self._run_cart_to_polar("cuda")
+
+    def test_merge_output_carrier_cpu(self):
+        self._run_merge_output_carrier("cpu")
+
+    @requires_cuda
+    def test_merge_output_carrier_cuda(self):
+        self._run_merge_output_carrier("cuda")

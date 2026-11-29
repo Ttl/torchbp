@@ -1627,6 +1627,7 @@ static void backprojection_polar_2d_grad_kernel_cpu(
           const complex64_t* grad,
           float* pos_grad,
           complex64_t *data_grad,
+          const BpCarrier &bpc,
           int idx,
           int idbatch) {
     const int idtheta = idx % Ntheta;
@@ -1648,11 +1649,18 @@ static void backprojection_polar_2d_grad_kernel_cpu(
 
     complex64_t g = grad[idbatch * Nr * Ntheta + idr * Ntheta + idtheta];
 
-    float arg_dealias = 0.0f;
-    if (dealias) {
-        const float d = sqrtf(r*r + z0*z0);
-        arg_dealias = -ref_phase * d + alias_fmod * idr;
-        // TODO: Missing z0 gradient.
+    // Same phase split as the forward kernel (see make_bp_carrier): the
+    // pulse loop works on d - R0 and the per-pixel carrier of the reference
+    // distance R0 (with the dealias carrier folded in) is applied once, to
+    // the incoming gradient.
+    // TODO: Missing z0 gradient.
+    const float R0sq = r*r + z0*z0;
+    const float R0 = sqrtf(R0sq);
+    const float s0 = range_index_base(bpc.idx, r, z0);
+    {
+        float car_sin, car_cos;
+        carrier_sincospi(bpc.car, r, z0, 0.0f, idr, &car_sin, &car_cos);
+        g *= complex64_t(car_cos, -car_sin);
     }
 
     complex64_t I = {0.0f, 1.0f};
@@ -1665,16 +1673,19 @@ static void backprojection_polar_2d_grad_kernel_cpu(
         float px = (x - pos_x);
         float py = (y - pos_y);
         // Image plane is assumed to be at z=0
-        float pz2 = pos_z * pos_z;
+        const float pzd = pos_z - z0;
 
         // Distance in polar form, matches the forward kernel (also past
         // |theta| = 1). d(pos) derivatives are unchanged: d(d^2)/d(pos_x)
         // = 2*(pos_x - x) with x held constant.
-        float d2 = r*r + pos_x*pos_x + pos_y*pos_y + pz2
-                 - 2.0f * (x * pos_x + y * pos_y);
+        const float e = pos_x*pos_x + pos_y*pos_y + pzd * (pos_z + z0)
+                      - 2.0f * (x * pos_x + y * pos_y);
+        const float d2 = R0sq + e;
         float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
+        const float den = d + R0;
+        const float delta = e / (den > 1e-30f ? den : 1e-30f);
 
-        float sx = delta_r * (d + d0);
+        float sx = s0 + delta_r * delta;
 
         float dx = 0.0f;
         float dy = 0.0f;
@@ -1693,7 +1704,7 @@ static void backprojection_polar_2d_grad_kernel_cpu(
             complex64_t s = (1.0f - interp_idx) * s0 + interp_idx * s1;
 
             float ref_sin, ref_cos;
-            sincospi(ref_phase * d - data_fmod * sx + arg_dealias, &ref_sin, &ref_cos);
+            sincospi(bpc.loop_coef_hc * delta, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
 
             if (have_pos_grad) {
@@ -1812,6 +1823,7 @@ std::vector<at::Tensor> backprojection_polar_2d_grad_cpu(
 
 	const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, alias_fmod, dealias);
 
     // Torch sets the OpenMP team size for this thread to 1 to avoid nested
     // parallelism inside its own intra-op pool, so a bare "omp parallel for"
@@ -1839,6 +1851,7 @@ std::vector<at::Tensor> backprojection_polar_2d_grad_cpu(
                           grad_ptr,
                           pos_grad_ptr,
                           data_grad_ptr,
+                          bpc,
                           idx,
                           idbatch
                           );
@@ -1874,10 +1887,12 @@ static void backprojection_cart_2d_row_cpu(
           int Ny,
           float d0,
           float data_fmod,
+          const BpCarrier &bpc,
           int idx,
           int idbatch) {
     constexpr int CHUNK = 256;
     float y_buf[CHUNK];
+    float hy_buf[CHUNK], ec_buf[CHUNK], r0sq_buf[CHUNK], r0d_buf[CHUNK], s0_buf[CHUNK];
     float accr[CHUNK], acci[CHUNK];
     float cs_buf[CHUNK], sn_buf[CHUNK], frac_buf[CHUNK];
     int idx_buf[CHUNK];
@@ -1886,6 +1901,16 @@ static void backprojection_cart_2d_row_cpu(
     const complex64_t* data_b = data + (size_t)idbatch * nsweeps * sweep_samples;
     const float* pos_b = pos + (size_t)idbatch * nsweeps * 3;
     complex64_t* img_row = img + ((size_t)idbatch * Nx + idx) * Ny;
+
+    // The pulse loop works on d - R0, R0 the distance from a reference
+    // point P (first sweep position of the batch) to the pixel, and the
+    // carrier of R0 is applied once per pixel in extended precision (see
+    // make_bp_carrier). d - R0 = e / (d + R0) with e = d^2 - R0^2 built
+    // from the platform offsets q = pos - P, so the loop never forms the
+    // phase of a km-scale distance in fp32.
+    const float Px = pos_b[0], Py = pos_b[1], Pz = pos_b[2];
+    float lx;
+    const float hx = diff_split(x, Px, &lx);
 
     for (int yb = 0; yb < Ny; yb += CHUNK) {
         const int nchunk = std::min(CHUNK, Ny - yb);
@@ -1896,28 +1921,42 @@ static void backprojection_cart_2d_row_cpu(
             accr[q] = 0.0f;
             acci[q] = 0.0f;
         }
+        for (int q = 0; q < nchunk; q++) {
+            float ly;
+            const float hy = diff_split(y_buf[q], Py, &ly);
+            const float ec = 2.0f * (hx * lx + hy * ly);
+            hy_buf[q] = hy;
+            ec_buf[q] = ec;
+            r0sq_buf[q] = hx * hx + hy * hy + Pz * Pz;
+            r0d_buf[q] = sqrtf(r0sq_buf[q]);
+            s0_buf[q] = range_index3(bpc.idx, hx, hy, Pz, ec);
+        }
 
         for(int i = 0; i < nsweeps; i++) {
             // Sweep reference position.
             const float pos_x = pos_b[i * 3 + 0];
             const float pos_y = pos_b[i * 3 + 1];
             const float pos_z = pos_b[i * 3 + 2];
-            const float pz2 = pos_z * pos_z;
-            // x is constant across the column, so px and px*px are too.
-            const float px = x - pos_x;
-            const float px2 = px * px;
+            // Pixel relative to P is (hx, hy, -Pz); the hx and Pz terms of
+            // e are constant across the column.
+            const float qx = pos_x - Px;
+            const float qy = pos_y - Py;
+            const float qz = pos_z - Pz;
+            const float ecol = qx * qx + qy * qy + qz * qz
+                             - 2.0f * (qx * hx - qz * Pz);
             const float* data_row = (const float*)(data_b + (size_t)i * sweep_samples);
 
             // Geometry + phase pass. idx = -1 marks pixels outside the data
             // range window.
 #pragma omp simd
             for (int q = 0; q < nchunk; q++) {
-                const float py = y_buf[q] - pos_y;
+                const float e = ecol - 2.0f * qy * hy_buf[q];
+                const float d2 = r0sq_buf[q] + e;
+                const float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
+                const float den = d + r0d_buf[q];
+                const float delta = e / (den > 1e-30f ? den : 1e-30f);
 
-                // Calculate distance to the pixel.
-                const float d = sqrtf(px2 + py * py + pz2);
-
-                const float sx = delta_r * (d + d0);
+                const float sx = s0_buf[q] + delta_r * delta;
                 const int id0 = (int)sx;
                 // Float-domain check: (int)sx truncates toward zero, so
                 // sx in (-1, 0) would pass an id0 >= 0 check and
@@ -1927,7 +1966,7 @@ static void backprojection_cart_2d_row_cpu(
                 frac_buf[q] = sx - id0;
 
                 float ref_sin, ref_cos;
-                sincospi(ref_phase * d - data_fmod * sx, &ref_sin, &ref_cos);
+                sincospi(bpc.loop_coef_hc * delta, &ref_sin, &ref_cos);
                 cs_buf[q] = ref_cos;
                 sn_buf[q] = ref_sin;
             }
@@ -1951,7 +1990,11 @@ static void backprojection_cart_2d_row_cpu(
 
 #pragma omp simd
         for (int q = 0; q < nchunk; q++) {
-            img_row[yb + q] = complex64_t(accr[q], acci[q]);
+            float car_sin, car_cos;
+            carrier_sincospi3(bpc.car, hx, hy_buf[q], Pz, ec_buf[q], 0.0f,
+                              &car_sin, &car_cos);
+            img_row[yb + q] = complex64_t(accr[q] * car_cos - acci[q] * car_sin,
+                                          accr[q] * car_sin + acci[q] * car_cos);
         }
     }
 }
@@ -1986,6 +2029,7 @@ at::Tensor backprojection_cart_2d_cpu(
 
     const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, 0.0, false);
     // Divide by 2 to get angle from the center.
     const float beamwidth_f = beamwidth / 2.0f;
 
@@ -2013,6 +2057,7 @@ at::Tensor backprojection_cart_2d_cpu(
                           Nx, Ny,
                           d0,
                           data_fmod/kPI,
+                          bpc,
                           idx, idbatch);
         }
     }
@@ -2038,6 +2083,7 @@ static void backprojection_cart_2d_grad_kernel_cpu(
           const complex64_t* grad,
           float* pos_grad,
           complex64_t *data_grad,
+          const BpCarrier &bpc,
           int idt,
           int idbatch) {
     const int idy = idt % Ny;
@@ -2057,6 +2103,25 @@ static void backprojection_cart_2d_grad_kernel_cpu(
 
     complex64_t I = {0.0f, 1.0f};
 
+    // Same phase split as backprojection_cart_2d_row_cpu: reference point P
+    // is the first sweep position, the pulse loop works on d - R0 and the
+    // per-pixel carrier of R0 is applied once, to the incoming gradient.
+    const float Px = pos[idbatch * nsweeps * 3 + 0];
+    const float Py = pos[idbatch * nsweeps * 3 + 1];
+    const float Pz = pos[idbatch * nsweeps * 3 + 2];
+    float lx, ly;
+    const float hx = diff_split(x, Px, &lx);
+    const float hy = diff_split(y, Py, &ly);
+    const float ec = 2.0f * (hx * lx + hy * ly);
+    const float R0sq = hx * hx + hy * hy + Pz * Pz;
+    const float R0 = sqrtf(R0sq);
+    const float s0 = range_index3(bpc.idx, hx, hy, Pz, ec);
+    {
+        float car_sin, car_cos;
+        carrier_sincospi3(bpc.car, hx, hy, Pz, ec, 0.0f, &car_sin, &car_cos);
+        g *= complex64_t(car_cos, -car_sin);
+    }
+
     for(int i = 0; i < nsweeps; i++) {
         // Sweep reference position.
         float pos_x = pos[idbatch * nsweeps * 3 + i * 3 + 0];
@@ -2064,12 +2129,20 @@ static void backprojection_cart_2d_grad_kernel_cpu(
         float pos_z = pos[idbatch * nsweeps * 3 + i * 3 + 2];
         float px = (x - pos_x);
         float py = (y - pos_y);
-        float pz2 = pos_z * pos_z;
+        const float qx = pos_x - Px;
+        const float qy = pos_y - Py;
+        const float qz = pos_z - Pz;
 
-        // Calculate distance to the pixel.
-        float d = sqrtf(px * px + py * py + pz2);
+        // Calculate distance to the pixel. Pixel relative to P is
+        // (hx, hy, -Pz).
+        const float e = qx * qx + qy * qy + qz * qz
+                      - 2.0f * (qx * hx + qy * hy - qz * Pz);
+        const float d2 = R0sq + e;
+        float d = sqrtf(d2 > 0.0f ? d2 : 0.0f);
+        const float den = d + R0;
+        const float delta = e / (den > 1e-30f ? den : 1e-30f);
 
-        float sx = delta_r * (d + d0);
+        float sx = s0 + delta_r * delta;
 
         float gx = 0.0f;
         float gy = 0.0f;
@@ -2088,7 +2161,7 @@ static void backprojection_cart_2d_grad_kernel_cpu(
             complex64_t s = (1.0f - interp_idx) * s0 + interp_idx * s1;
 
             float ref_sin, ref_cos;
-            sincospi(ref_phase * d - data_fmod * sx, &ref_sin, &ref_cos);
+            sincospi(bpc.loop_coef_hc * delta, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
 
             if (have_pos_grad) {
@@ -2194,6 +2267,7 @@ std::vector<at::Tensor> backprojection_cart_2d_grad_cpu(
 
     const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, 0.0, false);
     // Divide by 2 to get angle from the center.
     const float beamwidth_f = beamwidth / 2.0f;
 
@@ -2221,6 +2295,7 @@ std::vector<at::Tensor> backprojection_cart_2d_grad_cpu(
                           grad_ptr,
                           pos_grad_ptr,
                           data_grad_ptr,
+                          bpc,
                           idt, idbatch);
         }
     }
@@ -3179,6 +3254,7 @@ static void gpga_backprojection_2d_sweep_cpu(
           const complex64_t* data, const float* pos,
           complex64_t* data_out, int sweep_samples, int nsweeps,
           float ref_phase, float delta_r, int Ntarget, float d0, float data_fmod,
+          const BpCarrier &bpc,
           int idsweep0, int nsweep_tile) {
     constexpr int CHUNK = 256;
     float frac_buf[CHUNK], cs_buf[CHUNK], sn_buf[CHUNK];
@@ -3201,12 +3277,17 @@ static void gpga_backprojection_2d_sweep_cpu(
 
 #pragma omp simd
             for (int q = 0; q < nchunk; q++) {
-                const float px = tx[tb + q] - pos_x;
-                const float py = ty[tb + q] - pos_y;
-                const float pz = tz[tb + q] - pos_z;
-                const float d = sqrtf(px * px + py * py + pz * pz);
+                // Difference vector with the rounding of its components:
+                // the sample index and the phase of the distance are
+                // evaluated in extended precision (range_index3,
+                // carrier_sincospi3).
+                float lx, ly, lz;
+                const float px = diff_split(tx[tb + q], pos_x, &lx);
+                const float py = diff_split(ty[tb + q], pos_y, &ly);
+                const float pz = diff_split(tz[tb + q], pos_z, &lz);
+                const float ec = 2.0f * (px * lx + py * ly + pz * lz);
 
-                const float sx = delta_r * (d + d0);
+                const float sx = range_index3(bpc.idx, px, py, pz, ec);
                 const int id0 = (int)sx;
                 // Float-domain check: (int)sx truncates toward zero, so
                 // sx in (-1, 0) would pass an id0 >= 0 check and
@@ -3219,7 +3300,7 @@ static void gpga_backprojection_2d_sweep_cpu(
                 frac_buf[q] = sx - id0;
 
                 float ref_sin, ref_cos;
-                sincospi(ref_phase * d - data_fmod * sx, &ref_sin, &ref_cos);
+                carrier_sincospi3(bpc.car, px, py, pz, ec, 0.0f, &ref_sin, &ref_cos);
                 cs_buf[q] = ref_cos;
                 sn_buf[q] = ref_sin;
             }
@@ -3290,6 +3371,7 @@ at::Tensor gpga_backprojection_2d_cpu(
 
     const float delta_r = 1.0f / r_res;
     const float ref_phase = 4.0f * fc / kC0;
+    const BpCarrier bpc = make_bp_carrier(fc, r_res, d0, data_fmod, 0.0, false);
 
     // Unit-stride target coordinates for the vectorized geometry pass.
     std::vector<float> tx(Ntarget), ty(Ntarget), tz(Ntarget);
@@ -3307,7 +3389,7 @@ at::Tensor gpga_backprojection_2d_cpu(
         gpga_backprojection_2d_sweep_cpu(
                 tx.data(), ty.data(), tz.data(), data_ptr, pos_ptr,
                 data_out_ptr, sweep_samples, nsweeps, ref_phase, delta_r,
-                Ntarget, d0, data_fmod / kPI, idsweep,
+                Ntarget, d0, data_fmod / kPI, bpc, idsweep,
                 std::min((int64_t)GPGA_SWEEP_TILE, nsweeps - idsweep));
     }
     return data_out;

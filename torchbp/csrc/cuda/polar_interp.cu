@@ -239,7 +239,7 @@ template<typename T>
 __global__ void polar_to_cart_kernel_linear(const T *img, T
         *out, const float *origin, float rotation, float ref_phase, float r0,
         float dr, float theta0, float dtheta, int Nr, int Ntheta, float x0,
-        float dx, float y0, float dy, int Nx, int Ny, float alias_fmod) {
+        float dx, float y0, float dy, int Nx, int Ny, float alias_fmod, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
@@ -276,7 +276,7 @@ __global__ void polar_to_cart_kernel_linear(const T *img, T
         T v = interp2d<T>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         if constexpr (::cuda::std::is_same_v<T, complex64_t>) {
             float ref_sin, ref_cos;
-            sincospif(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+            grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             out[idbatch * Nx * Ny + idx*Ny + idy] = v * ref;
         } else {
@@ -295,7 +295,7 @@ __global__ void polar_to_cart_kernel_linear_grad(const complex64_t *img,
         const float *origin, float rotation, float ref_phase,
         float r0, float dr, float theta0, float dtheta, int Nr, int Ntheta,
         float x0, float dx, float y0, float dy, int Nx, int Ny, float alias_fmod,
-        const complex64_t *grad, complex64_t *img_grad, float *origin_grad) {
+        const complex64_t *grad, complex64_t *img_grad, float *origin_grad, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
@@ -337,7 +337,7 @@ __global__ void polar_to_cart_kernel_linear_grad(const complex64_t *img,
     if (active && cosa >= 0 && dri >= 0.0f && dri_int < Nr-1 && dti >= 0.0f && dti_int < Ntheta-1) {
         complex64_t v = interp2d<complex64_t>(&img[idbatch * Nr * Ntheta], Nr, Ntheta, dri_int, dri_frac, dti_int, dti_frac);
         float ref_sin, ref_cos;
-        sincospif(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+        grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
         complex64_t ref = {ref_cos, ref_sin};
 
         if (origin_grad != nullptr) {
@@ -451,6 +451,7 @@ at::Tensor polar_to_cart_linear_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
 	if (img.dtype() == at::kComplexFloat) {
@@ -475,8 +476,8 @@ at::Tensor polar_to_cart_linear_cuda(
                       dy,
                       Nx,
                       Ny,
-                      alias_fmod/kPI
-                      );
+                      alias_fmod/kPI,
+                      gc);
     } else {
         float* img_ptr = img_contig.data_ptr<float>();
         float* out_ptr = out.data_ptr<float>();
@@ -499,8 +500,8 @@ at::Tensor polar_to_cart_linear_cuda(
                       dy,
                       Nx,
                       Ny,
-                      alias_fmod/kPI
-                      );
+                      alias_fmod/kPI,
+                      gc);
     }
 	return out;
 }
@@ -562,6 +563,7 @@ std::vector<at::Tensor> polar_to_cart_linear_grad_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     polar_to_cart_kernel_linear_grad
@@ -585,8 +587,8 @@ std::vector<at::Tensor> polar_to_cart_linear_grad_cuda(
                   alias_fmod/kPI,
                   (const complex64_t*)grad_ptr,
                   (complex64_t*)img_grad_ptr,
-                  origin_grad_ptr
-                  );
+                  origin_grad_ptr,
+                      gc);
     std::vector<at::Tensor> ret;
     ret.push_back(img_grad);
     ret.push_back(origin_grad);
@@ -597,7 +599,7 @@ template<typename T>
 __global__ void polar_to_cart_kernel_lanczos(const T *img, T
         *out, const float *origin, float rotation, float ref_phase, float r0,
         float dr, float theta0, float dtheta, int Nr, int Ntheta, float x0,
-        float dx, float y0, float dy, int Nx, int Ny, float alias_fmod, int order) {
+        float dx, float y0, float dy, int Nx, int Ny, float alias_fmod, int order, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idy = id1 % Ny;
     const int idx = id1 / Ny;
@@ -633,7 +635,7 @@ __global__ void polar_to_cart_kernel_lanczos(const T *img, T
                 &img[idbatch * Nr * Ntheta], Nr, Ntheta, dri, dti, order);
         if constexpr (::cuda::std::is_same_v<T, complex64_t>) {
             float ref_sin, ref_cos;
-            sincospif(ref_phase * dz - alias_fmod * dri, &ref_sin, &ref_cos);
+            grid_carrier_sincospi(gc, x, orig0, y, orig1, orig2, &ref_sin, &ref_cos);
             complex64_t ref = {ref_cos, ref_sin};
             out[idbatch * Nx * Ny + idx*Ny + idy] = v * ref;
         } else {
@@ -685,6 +687,7 @@ at::Tensor polar_to_cart_lanczos_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, 1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
 	if (img.dtype() == at::kComplexFloat) {
@@ -710,8 +713,8 @@ at::Tensor polar_to_cart_lanczos_cuda(
                       Nx,
                       Ny,
                       alias_fmod/kPI,
-                      order
-                      );
+                      order,
+                      gc);
     } else {
         float* img_ptr = img_contig.data_ptr<float>();
         float* out_ptr = out.data_ptr<float>();
@@ -735,8 +738,8 @@ at::Tensor polar_to_cart_lanczos_cuda(
                       Nx,
                       Ny,
                       alias_fmod/kPI,
-                      order
-                      );
+                      order,
+                      gc);
     }
 	return out;
 }
@@ -751,7 +754,7 @@ template<typename T>
 __global__ void cart_to_polar_kernel_linear(const T *img, T *out,
         const float *origin, float rotation, float ref_phase, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
-        float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod) {
+        float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
@@ -797,7 +800,7 @@ __global__ void cart_to_polar_kernel_linear(const T *img, T *out,
                     const float dk = sqrtf(xk2 + (yk-orig1)*(yk-orig1));
                     const float dzk = sqrtf(dk*dk + orig2*orig2);
                     float ref_sin, ref_cos;
-                    sincospif(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                    grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                     const complex64_t ref = {ref_cos, ref_sin};
                     v += wx[a] * wy[b] * ref * img[idbatch * Nx * Ny + (xi_int+a)*Ny + yi_int+b];
                 }
@@ -820,7 +823,7 @@ __global__ void cart_to_polar_kernel_linear_grad(const complex64_t *img,
         const float *origin, float rotation, float ref_phase, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
         float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod,
-        const complex64_t *grad, complex64_t *img_grad, float *origin_grad) {
+        const complex64_t *grad, complex64_t *img_grad, float *origin_grad, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
@@ -873,7 +876,7 @@ __global__ void cart_to_polar_kernel_linear_grad(const complex64_t *img,
                 const float dk = sqrtf((xk-orig0)*(xk-orig0) + (yk-orig1)*(yk-orig1));
                 const float dzk = sqrtf(dk*dk + orig2*orig2);
                 float ref_sin, ref_cos;
-                sincospif(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                 const complex64_t ref = {ref_cos, ref_sin};
                 const complex64_t vk = ref * img[idbatch * Nx * Ny + (xi_int+a)*Ny + yi_int+b];
 
@@ -928,7 +931,7 @@ __global__ void cart_to_polar_kernel_lanczos(const T *img, T *out,
         const float *origin, float rotation, float ref_phase, float x0,
         float dx, float y0, float dy, int Nx, int Ny, float r0, float dr,
         float theta0, float dtheta, int Nr, int Ntheta, float alias_fmod,
-        int order) {
+        int order, GridCarrier gc) {
     const int id1 = blockIdx.x * blockDim.x + threadIdx.x;
     const int idtheta = id1 % Ntheta;
     const int idr = id1 / Ntheta;
@@ -975,7 +978,7 @@ __global__ void cart_to_polar_kernel_lanczos(const T *img, T *out,
                     const float dk = sqrtf(xk2 + (yk-orig1)*(yk-orig1));
                     const float dzk = sqrtf(dk*dk + orig2*orig2);
                     float ref_sin, ref_cos;
-                    sincospif(-(ref_phase * dzk - alias_fmod * (dk - r0) / dr), &ref_sin, &ref_cos);
+                    grid_carrier_sincospi(gc, xk, orig0, yk, orig1, orig2, &ref_sin, &ref_cos);
                     const complex64_t ref = {ref_cos, ref_sin};
                     row_sum += wy * ref * img[idbatch * Nx * Ny + i*Ny + j];
                 }
@@ -1031,6 +1034,7 @@ at::Tensor cart_to_polar_linear_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
 	if (img.dtype() == at::kComplexFloat) {
@@ -1055,8 +1059,8 @@ at::Tensor cart_to_polar_linear_cuda(
                       dtheta,
                       Nr,
                       Ntheta,
-                      alias_fmod/kPI
-                      );
+                      alias_fmod/kPI,
+                      gc);
     } else {
         float* img_ptr = img_contig.data_ptr<float>();
         float* out_ptr = out.data_ptr<float>();
@@ -1079,8 +1083,8 @@ at::Tensor cart_to_polar_linear_cuda(
                       dtheta,
                       Nr,
                       Ntheta,
-                      alias_fmod/kPI
-                      );
+                      alias_fmod/kPI,
+                      gc);
     }
 	return out;
 }
@@ -1142,6 +1146,7 @@ std::vector<at::Tensor> cart_to_polar_linear_grad_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     cart_to_polar_kernel_linear_grad
@@ -1165,8 +1170,8 @@ std::vector<at::Tensor> cart_to_polar_linear_grad_cuda(
                   alias_fmod/kPI,
                   (const complex64_t*)grad_ptr,
                   (complex64_t*)img_grad_ptr,
-                  origin_grad_ptr
-                  );
+                  origin_grad_ptr,
+                      gc);
     std::vector<at::Tensor> ret;
     ret.push_back(img_grad);
     ret.push_back(origin_grad);
@@ -1209,6 +1214,7 @@ at::Tensor cart_to_polar_lanczos_cuda(
 	dim3 block_count = {block_x, static_cast<unsigned int>(nbatch), 1};
 
     const float ref_phase = 4.0f * fc / kC0;
+    const GridCarrier gc = make_grid_carrier(fc, alias_fmod, r0, dr, -1.0);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
 	if (img.dtype() == at::kComplexFloat) {
@@ -1234,8 +1240,8 @@ at::Tensor cart_to_polar_lanczos_cuda(
                       Nr,
                       Ntheta,
                       alias_fmod/kPI,
-                      order
-                      );
+                      order,
+                      gc);
     } else {
         float* img_ptr = img_contig.data_ptr<float>();
         float* out_ptr = out.data_ptr<float>();
@@ -1259,8 +1265,8 @@ at::Tensor cart_to_polar_lanczos_cuda(
                       Nr,
                       Ntheta,
                       alias_fmod/kPI,
-                      order
-                      );
+                      order,
+                      gc);
     }
 	return out;
 }

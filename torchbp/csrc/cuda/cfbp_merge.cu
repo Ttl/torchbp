@@ -51,8 +51,17 @@ __global__ void cfbp_merge2_kernel(const complex64_t *img0, const complex64_t *i
         }
 
         const float d = sqrtf(xr * xr + yr * yr + z * z);
+        // d - dp as the difference of squares over the sum: the two km-scale
+        // fp32 distances differ by the small origin offset, and their
+        // direct difference is only good to ~1e-4 m (tens of mrad of
+        // carrier at C band).
+        // xr - xrp is the origin offset itself; taking it from the
+        // parameters avoids the rounding of the two pixel coordinates.
+        const float ax = (id == 0 ? ox0 : ox1) - oxp;
+        const float ay = (id == 0 ? oy0 : oy1) - oyp;
+        const float e = ax * (xr + xrp) + ay * (yr + yrp) + (z - zp) * (z + zp);
         float ref_sin, ref_cos;
-        sincospif(ref_phase * (d - dp), &ref_sin, &ref_cos);
+        sincospif(ref_phase * (e / fmaxf(d + dp, 1e-30f)), &ref_sin, &ref_cos);
         pixel += complex64_t(sr * ref_cos - si * ref_sin, sr * ref_sin + si * ref_cos);
     }
     out[((size_t)idbatch * Nx + idxx) * Nyout + idy] = pixel;

@@ -140,6 +140,10 @@ static void cfbp_merge2_row_cpu(
     const float cp = xrp * xrp + zp * zp;
     const float c0 = xr0 * xr0 + z0 * z0;
     const float c1 = xr1 * xr1 + z1 * z1;
+    const float ax0 = ox0 - oxp, ay0 = oy0 - oyp;
+    const float ax1 = ox1 - oxp, ay1 = oy1 - oyp;
+    const float ez0 = (z0 - zp) * (z0 + zp);
+    const float ez1 = (z1 - zp) * (z1 + zp);
 
     const float* row0 = (const float*)(img0 + ((size_t)idbatch * Nx + ix) * Ny0);
     const float* row1 = (const float*)(img1 + ((size_t)idbatch * Nx + ix) * Ny1);
@@ -159,8 +163,15 @@ static void cfbp_merge2_row_cpu(
             const float dp = sqrtf(cp + yrp * yrp);
             const float d0 = sqrtf(c0 + yr0 * yr0);
             const float d1 = sqrtf(c1 + yr1 * yr1);
-            sincospi(ref_phase * (d0 - dp), &sn0_buf[q], &cs0_buf[q]);
-            sincospi(ref_phase * (d1 - dp), &sn1_buf[q], &cs1_buf[q]);
+            // d - dp as the difference of squares over the sum (origin
+            // offsets taken from the parameters): the direct difference of
+            // the two km-scale fp32 distances is only good to ~1e-4 m.
+            const float e0 = ax0 * (xr0 + xrp) + ay0 * (yr0 + yrp) + ez0;
+            const float e1 = ax1 * (xr1 + xrp) + ay1 * (yr1 + yrp) + ez1;
+            const float den0 = d0 + dp;
+            const float den1 = d1 + dp;
+            sincospi(ref_phase * (e0 / (den0 > 1e-30f ? den0 : 1e-30f)), &sn0_buf[q], &cs0_buf[q]);
+            sincospi(ref_phase * (e1 / (den1 > 1e-30f ? den1 : 1e-30f)), &sn1_buf[q], &cs1_buf[q]);
         }
 
 #pragma omp simd

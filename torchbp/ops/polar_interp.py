@@ -398,6 +398,34 @@ def _alias_mode(alias: bool, output_alias: bool) -> int:
     return 3 if not output_alias else 0
 
 
+def _split_output_carrier(alias: bool, output_alias: bool) -> tuple[int, bool]:
+    """Merge op alias mode with the range carrier of the output left out.
+
+    Returns the mode for the op and whether the carrier is to be applied
+    afterwards with :func:`_apply_output_carrier`. The merge kernels evaluate
+    that carrier in fp32, which at km ranges is tens of mrad off; the
+    ``polar_range_dealias`` op evaluates the same carrier in extended
+    precision. ``alias_fmod`` handling (a small phase) stays in the kernel.
+    """
+    if alias:
+        return (0 if output_alias else 3), True
+    return _alias_mode(alias, output_alias), False
+
+
+def _apply_output_carrier(img: Tensor, fc: float, r0, dr, theta0, dtheta,
+                          nr, ntheta, z0, dem) -> Tensor:
+    """Multiply a merged image on the given output grid by
+    exp(+j*4*pi*fc/c*R), R the distance from (0, 0, z0) to the pixel (on the
+    DEM if given)."""
+    if img.dtype != torch.complex64:
+        raise ValueError("alias=True needs a complex64 merge output")
+    out = torch.ops.torchbp.polar_range_dealias(
+        img, dem, 1, nr, ntheta, -fc, r0, dr, theta0, dtheta,
+        0.0, 0.0, float(z0), 0.0
+    )
+    return out.reshape(img.shape)
+
+
 def _pack_merge_grids(
     grid_polars,
     grid_polar_new,
@@ -549,9 +577,9 @@ def ffbp_merge2_lanczos(
     assert dorigin1.shape == (3,)
     dorigin = torch.stack((dorigin0, dorigin1), dim=0)
 
-    alias_mode = _alias_mode(alias, output_alias)
+    alias_mode, carrier = _split_output_carrier(alias, output_alias)
 
-    return torch.ops.torchbp.ffbp_merge2_lanczos.default(
+    out = torch.ops.torchbp.ffbp_merge2_lanczos.default(
         img0,
         img1,
         dorigin,
@@ -574,6 +602,10 @@ def ffbp_merge2_lanczos(
         alias_fmod,
         dem,
     )
+    if carrier:
+        out = _apply_output_carrier(
+            out, fc, r3_0, dr3, theta3_0, dtheta3, nr3, ntheta3, z0, dem)
+    return out
 
 
 def ffbp_merge2_knab(
@@ -669,9 +701,9 @@ def ffbp_merge2_knab(
     assert dorigin1.shape == (3,)
     dorigin = torch.stack((dorigin0, dorigin1), dim=0)
 
-    alias_mode = _alias_mode(alias, output_alias)
+    alias_mode, carrier = _split_output_carrier(alias, output_alias)
 
-    return torch.ops.torchbp.ffbp_merge2_knab.default(
+    out = torch.ops.torchbp.ffbp_merge2_knab.default(
         img0,
         img1,
         dorigin,
@@ -697,6 +729,10 @@ def ffbp_merge2_knab(
         m2_0,
         m2_1,
     )
+    if carrier:
+        out = _apply_output_carrier(
+            out, fc, r3_0, dr3, theta3_0, dtheta3, nr3, ntheta3, z0, dem)
+    return out
 
 
 def ffbp_merge2_poly(
@@ -826,9 +862,9 @@ def ffbp_merge2_poly(
     assert dorigin1.shape == (3,)
     dorigin = torch.stack((dorigin0, dorigin1), dim=0)
 
-    alias_mode = _alias_mode(alias, output_alias)
+    alias_mode, carrier = _split_output_carrier(alias, output_alias)
 
-    return torch.ops.torchbp.ffbp_merge2_poly.default(
+    out = torch.ops.torchbp.ffbp_merge2_poly.default(
         img0,
         img1,
         dorigin,
@@ -855,6 +891,10 @@ def ffbp_merge2_poly(
         m2_1,
         out_dtype,
     )
+    if carrier:
+        out = _apply_output_carrier(
+            out, fc, r3_0, dr3, theta3_0, dtheta3, nr3, ntheta3, z0, dem)
+    return out
 
 
 def ffbp_merge2_poly_weighted(
@@ -989,7 +1029,7 @@ def ffbp_merge2_poly_weighted(
     assert dorigin1.shape == (3,)
     dorigin = torch.stack((dorigin0, dorigin1), dim=0)
 
-    alias_mode = _alias_mode(alias, output_alias)
+    alias_mode, carrier = _split_output_carrier(alias, output_alias)
 
     # Prepare weight map parameters
     def get_weight_grid_params(w1_map, w2_map, wgrid):
@@ -1052,6 +1092,10 @@ def ffbp_merge2_poly_weighted(
         m2_1,
         out_dtype,
     )
+    img_out = result[0]
+    if carrier:
+        img_out = _apply_output_carrier(
+            img_out, fc, r3_0, dr3, theta3_0, dtheta3, nr3, ntheta3, z0, dem)
 
     if output_weight_map:
         # Compute decimated grid parameters for the output weight maps
@@ -1066,8 +1110,8 @@ def ffbp_merge2_poly_weighted(
             "nr": out_nr_dec,
             "ntheta": out_ntheta_dec,
         }
-        return result[0], result[1], result[2], merged_weight_grid
-    return result[0], None, None, None
+        return img_out, result[1], result[2], merged_weight_grid
+    return img_out, None, None, None
 
 
 def ffbp_merge2(
